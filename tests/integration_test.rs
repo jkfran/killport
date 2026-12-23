@@ -573,16 +573,20 @@ fn test_connected_udp_socket_is_not_a_target() {
 // ─── Edge Cases ──────────────────────────────────────────────────────────────
 
 #[test]
-fn test_port_zero() {
-    // Port 0 may match system processes on some OSes, so just verify it doesn't crash
+fn test_port_zero_is_rejected() {
+    // Sockets that were never bound report port 0, so accepting it would kill
+    // unrelated processes. Keep --dry-run: without it, a regression kills them.
     let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
-    cmd.args(["0", "--no-fail"]).assert().success();
+    let command = cmd.args(["0", "--dry-run"]).assert().failure();
+    let stderr = String::from_utf8_lossy(&command.get_output().stderr);
+    assert!(stderr.contains("invalid value '0'"), "Got: {}", stderr);
 }
 
 #[test]
 fn test_port_65535() {
+    // No test process owns this port, so don't kill whatever might.
     let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
-    cmd.args(["65535"])
+    cmd.args(["65535", "--dry-run"])
         .assert()
         .code(2)
         .stdout("No service found using port 65535\n");

@@ -1,18 +1,32 @@
 #![allow(dead_code)]
 
-use std::net::TcpListener;
+use std::io::ErrorKind;
+use std::net::{TcpListener, UdpSocket};
 use std::process::{Child, Command as SystemCommand};
 use std::time::{Duration, Instant};
 use std::{fs::File, io::Write, path::Path, thread};
 
-/// Returns an available port by binding to port 0 and reading the assigned port.
+/// Returns a port that is free for both TCP and UDP.
+///
+/// killport matches either protocol, so handing out a port that another
+/// program holds over UDP would get that program killed.
 pub fn get_available_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port 0");
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    // Small delay to ensure the OS releases the port
-    thread::sleep(Duration::from_millis(50));
-    port
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port 0");
+        let port = listener.local_addr().unwrap().port();
+        if udp_port_in_use("0.0.0.0", port) || udp_port_in_use("::", port) {
+            continue;
+        }
+        drop(listener);
+        // Small delay to ensure the OS releases the port
+        thread::sleep(Duration::from_millis(50));
+        return port;
+    }
+}
+
+/// Other bind errors (such as IPv6 being disabled) don't mean the port is taken.
+fn udp_port_in_use(address: &str, port: u16) -> bool {
+    matches!(UdpSocket::bind((address, port)), Err(e) if e.kind() == ErrorKind::AddrInUse)
 }
 
 /// Polls until a TCP connection can be established on the given port, or times out.

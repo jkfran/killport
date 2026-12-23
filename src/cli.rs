@@ -46,7 +46,8 @@ pub struct KillPortArgs {
     #[arg(
         name = "ports",
         help = "The list of port numbers to kill processes or containers on",
-        required = true
+        required = true,
+        value_parser = clap::value_parser!(u16).range(1..)
     )]
     pub ports: Vec<u16>,
 
@@ -183,8 +184,13 @@ mod tests {
 
     #[test]
     fn test_cli_args_port_zero() {
-        let args = KillPortArgs::try_parse_from(["killport", "0"]).unwrap();
-        assert_eq!(args.ports, vec![0]);
+        assert!(KillPortArgs::try_parse_from(["killport", "0"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_args_port_one() {
+        let args = KillPortArgs::try_parse_from(["killport", "1"]).unwrap();
+        assert_eq!(args.ports, vec![1]);
     }
 
     #[test]
