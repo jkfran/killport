@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 
-# Packages a finished release build as killport-<target>.tar.gz in the current
+# Packages a finished release build as killport-<name>.tar.gz in the current
 # directory: the binary, shell completions, and the man page.
 #
-# Usage: scripts/package.sh <rust-target>
+# Usage: scripts/package.sh <rust-target> <name>
 #
-# install.sh depends on this layout; the Cross Build CI job runs both together.
+# install.sh and other people's scripts depend on the names and on this layout.
 
 set -euo pipefail
 
 target=$1
 release_dir="target/$target/release"
-staging="killport-${target/-unknown/}"
+staging="killport-$2"
 
 binary="$release_dir/killport"
 if [[ "$target" == *windows* ]]; then

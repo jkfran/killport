@@ -74,7 +74,31 @@ jobs:
         run: cargo test --doc
 
   # ──────────────────────────────────────────────
-  # Job 4: Docker Integration Tests
+  # Job 4: Tests on a static build, which is what the Linux downloads are
+  # ──────────────────────────────────────────────
+  test-static:
+    name: Test (static Linux build)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
+      RUSTFLAGS: -C linker=rust-lld
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-static
+      - name: Run all tests
+        run: cargo test
+      - name: Pull nginx image
+        run: docker pull nginx:alpine
+      - name: Run container integration tests
+        run: cargo test --test container_integration_test -- --ignored
+
+  # ──────────────────────────────────────────────
+  # Job 5: Docker Integration Tests
   # ──────────────────────────────────────────────
   docker-tests:
     name: Docker Integration Tests
@@ -91,7 +115,7 @@ jobs:
         run: cargo test --test container_integration_test -- --ignored
 
   # ──────────────────────────────────────────────
-  # Job 5: Code Coverage
+  # Job 6: Code Coverage
   # ──────────────────────────────────────────────
   coverage:
     name: Code Coverage
@@ -113,7 +137,7 @@ jobs:
           fail_ci_if_error: false
 
   # ──────────────────────────────────────────────
-  # Job 6: Security Audit
+  # Job 7: Security Audit
   # ──────────────────────────────────────────────
   audit:
     name: Security Audit
@@ -130,37 +154,68 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ──────────────────────────────────────────────
-  # Job 7: Release Builds — build and package every target the way the Release
-  # workflow does, so problems show up here and not halfway through publishing.
-  # Installs the archive too, since install.sh depends on its layout.
+  # Job 8: Packages — build, package, and try out every download. The Release
+  # workflow publishes these exact files, so a problem with any of them shows up
+  # here, before anything is public.
+  #
+  # The Linux builds are static (musl), so they run on any distribution. Rust
+  # brings the linker and libc for that. It has no static s390x target, so that
+  # one is built with Ubuntu's cross-compiler and needs glibc 2.34 or newer.
   # ──────────────────────────────────────────────
-  cross-build:
-    name: Cross Build (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+  package:
+    name: Package (${{ matrix.name }})
+    # Not ubuntu-latest: a newer cross-compiler could raise the glibc s390x needs.
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
+        # People's scripts download these by name, so the names never change,
+        # even though the Linux builds don't use gnu targets anymore.
+        # `platform` and `image` are the system that a Linux build is tested on.
         include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: i686-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: armv7-unknown-linux-gnueabihf
-            runner: ubuntu-latest
-          - target: arm-unknown-linux-gnueabihf
-            runner: ubuntu-latest
-          - target: powerpc64le-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: s390x-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-apple-darwin
+          - name: x86_64-linux-gnu
+            target: x86_64-unknown-linux-musl
+            linker: rust-lld
+            platform: linux/amd64
+          - name: i686-linux-gnu
+            target: i686-unknown-linux-musl
+            linker: rust-lld
+            platform: linux/386
+          - name: aarch64-linux-gnu
+            target: aarch64-unknown-linux-musl
+            linker: rust-lld
+            platform: linux/arm64
+            apt: qemu-user-static
+          - name: armv7-linux-gnueabihf
+            target: armv7-unknown-linux-musleabihf
+            linker: rust-lld
+            platform: linux/arm/v7
+            apt: qemu-user-static
+          - name: arm-linux-gnueabihf
+            target: arm-unknown-linux-musleabihf
+            linker: rust-lld
+            platform: linux/arm/v5
+            apt: qemu-user-static
+          - name: powerpc64le-linux-gnu
+            target: powerpc64le-unknown-linux-musl
+            linker: rust-lld
+            platform: linux/ppc64le
+            apt: qemu-user-static
+          - name: s390x-linux-gnu
+            target: s390x-unknown-linux-gnu
+            linker: s390x-linux-gnu-gcc
+            platform: linux/s390x
+            image: ubuntu:21.10 # glibc 2.34
+            apt: gcc-s390x-linux-gnu qemu-user-static
+          - name: aarch64-apple-darwin
+            target: aarch64-apple-darwin
             runner: macos-latest
-          - target: x86_64-apple-darwin
+          - name: x86_64-apple-darwin
+            target: x86_64-apple-darwin
             runner: macos-latest
-          - target: x86_64-pc-windows-gnu
-            runner: ubuntu-latest
+          - name: x86_64-pc-windows-gnu
+            target: x86_64-pc-windows-gnu
+            apt: mingw-w64
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -168,29 +223,75 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cross-${{ matrix.target }}
-      - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-        if: matrix.runner == 'ubuntu-latest'
-      - name: Build (cross)
-        run: cross build --release --target ${{ matrix.target }}
-        if: matrix.runner == 'ubuntu-latest'
-      - name: Build (native)
-        run: cargo build --release --target ${{ matrix.target }}
-        if: matrix.runner != 'ubuntu-latest'
+          key: package-${{ matrix.target }}
+      - name: Install ${{ matrix.apt }}
+        if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.linker && format('-C linker={0}', matrix.linker) }}
       - name: Package
-        run: scripts/package.sh ${{ matrix.target }}
-      - name: Install the packaged archive and run it
-        # The targets these runners can execute themselves.
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
+        run: scripts/package.sh ${{ matrix.target }} ${{ matrix.name }}
+      - name: Test on an old Linux
+        if: matrix.platform
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} --volume "$PWD:/repo:ro" --workdir /repo \
+            ${{ matrix.image || 'debian/eol:jessie' }} \
+            sh scripts/smoke-test.sh killport-${{ matrix.name }}/killport
+      - name: Test on macOS
+        if: runner.os == 'macOS'
+        run: scripts/smoke-test.sh killport-${{ matrix.name }}/killport
+      - name: Test install.sh with the package
+        # The packages that install.sh picks on these runners.
+        if: matrix.name == 'x86_64-linux-gnu' || matrix.name == 'aarch64-apple-darwin'
         run: |
           HOME=$(mktemp -d)
           export HOME
           KILLPORT_BASE_URL="file://$PWD" sh install.sh
           "$HOME/.local/bin/killport" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: killport-${{ matrix.name }}
+          path: killport-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+          # A failed release can be re-run for this long.
+          retention-days: 30
 
   # ──────────────────────────────────────────────
-  # Job 8: Documentation
+  # Job 9: Windows Package — built on Linux above, so it needs Windows to test
+  # ──────────────────────────────────────────────
+  package-windows:
+    name: Package Test (Windows)
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: killport-x86_64-pc-windows-gnu
+      - name: Unpack and test
+        shell: bash
+        run: |
+          tar -xzf killport-x86_64-pc-windows-gnu.tar.gz
+          scripts/smoke-test.sh killport-x86_64-pc-windows-gnu/killport.exe
+
+  # ──────────────────────────────────────────────
+  # Job 10: Crate — the files that would go to crates.io have to build
+  # ──────────────────────────────────────────────
+  crate:
+    name: Crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: crate
+      - run: cargo package --locked
+
+  # ──────────────────────────────────────────────
+  # Job 11: Documentation
   # ──────────────────────────────────────────────
   docs:
     name: Documentation
@@ -206,7 +307,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   # ──────────────────────────────────────────────
-  # Job 9: MSRV — the rust-version claimed in Cargo.toml must compile.
+  # Job 12: MSRV — the rust-version claimed in Cargo.toml must compile.
   # Gates dependency updates that would silently raise the floor.
   # Keep the toolchain here in sync with rust-version in Cargo.toml.
   # ──────────────────────────────────────────────
@@ -224,14 +325,26 @@ jobs:
       - run: cargo check --all-targets --locked
 
   # ──────────────────────────────────────────────
-  # Job 10: Aggregate gate — the single required status check.
+  # Job 13: Aggregate gate — the single required status check.
   # Branch ruleset and Dependabot auto-merge key off this job,
   # so it must fail unless every job above succeeded.
   # ──────────────────────────────────────────────
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, docker-tests, coverage, audit, cross-build, docs, msrv]
+    needs:
+      - fmt
+      - clippy
+      - test
+      - test-static
+      - docker-tests
+      - coverage
+      - audit
+      - package
+      - package-windows
+      - crate
+      - docs
+      - msrv
     runs-on: ubuntu-latest
     steps:
       - name: Check that all jobs succeeded
