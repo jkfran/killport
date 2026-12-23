@@ -159,8 +159,8 @@ jobs:
   # here, before anything is public.
   #
   # The Linux builds are static (musl), so they don't depend on the system's libc.
-  # Rust brings the linker and libc for that. It has no static s390x target, so
-  # that one is built with Ubuntu's cross-compiler and needs glibc 2.34 or newer.
+  # Rust brings the linker and libc for that, but not for s390x, so that one is
+  # built with Ubuntu's cross-compiler and needs glibc 2.34 or newer.
   # ──────────────────────────────────────────────
   package:
     name: Package (${{ matrix.name }})
@@ -255,6 +255,9 @@ jobs:
           name: killport-${{ matrix.name }}
           path: killport-${{ matrix.name }}.tar.gz
           if-no-files-found: error
+          # Without this, a re-run keeps the previous file under the same name,
+          # and that one would be tested and released instead of the new one.
+          overwrite: true
           # A failed release can be re-run for this long.
           retention-days: 30
 
