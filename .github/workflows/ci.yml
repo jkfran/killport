@@ -158,9 +158,9 @@ jobs:
   # workflow publishes these exact files, so a problem with any of them shows up
   # here, before anything is public.
   #
-  # The Linux builds are static (musl), so they run on any distribution. Rust
-  # brings the linker and libc for that. It has no static s390x target, so that
-  # one is built with Ubuntu's cross-compiler and needs glibc 2.34 or newer.
+  # The Linux builds are static (musl), so they don't depend on the system's libc.
+  # Rust brings the linker and libc for that. It has no static s390x target, so
+  # that one is built with Ubuntu's cross-compiler and needs glibc 2.34 or newer.
   # ──────────────────────────────────────────────
   package:
     name: Package (${{ matrix.name }})
