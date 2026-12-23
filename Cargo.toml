@@ -3,6 +3,9 @@ name = "killport"
 version = "2.0.3"
 authors = ["Francisco Jimenez Cabrera <jkfran@gmail.com>"]
 edition = "2021"
+# Makes `cargo update` skip versions that need a newer Rust than rust-version.
+# Without it, an automated dependency refresh breaks the MSRV job.
+resolver = "3"
 # Actual floor of the dependency tree (icu crates); enforced by the MSRV CI job.
 rust-version = "1.86"
 license = "MIT"
