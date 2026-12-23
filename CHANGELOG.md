@@ -7,55 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.3] - 2026-09-01
+## [2.0.3] - 2026-12-23
+
+### Fixed
+- Only processes listening on the port are killed. Programs that merely had an outgoing connection from that port number, such as a browser or a sync client, used to be killed too. On Windows this covers TCP only, because Windows doesn't report which UDP sockets are connected
+- Port 0 is rejected. It used to kill unrelated processes that own a socket that was never bound, including macOS system services
+- `install.sh` puts `killport` in `~/.local/bin` again. Since v2.0.0 it reported success but left the binary in a `killport-<target>` folder there, which is safe to delete. It now stops with an error if the download fails or the binary doesn't run, and it works on ppc64le
+
+### Security
+- Updated `url` and `serde_json` to versions without known vulnerabilities (RUSTSEC-2026-0592, RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659)
 
 ### Dependencies
 
-- build(deps): bump log in the cargo-minor-patch group (#56)
-- build(deps): bump bollard in the cargo-minor-patch group (#55)
-- build(deps): bump clap_mangen in the cargo-minor-patch group (#54)
-- build(deps): bump the cargo-minor-patch group with 3 updates (#53)
+- Dependency updates now skip versions that need a newer Rust than the supported minimum (1.86)
 - Updating aho-corasick v1.1.4 -> v1.1.5
-- Updating android_system_properties v0.1.5 -> v0.1.6
-- Updating bstr v1.13.0 -> v1.13.1
-- Updating cc v1.4.0 -> v1.4.4
-- Updating crc32fast v1.5.0 -> v1.5.1
-- Updating either v1.17.0 -> v1.18.0
-- Updating find-msvc-tools v0.1.9 -> v0.1.11
-- Updating flate2 v1.1.9 -> v1.1.10
+- Updating android_system_properties v0.1.5 -> v0.1.7
+- Updating anstream v1.0.0 -> v1.0.1
+- Updating anstyle v1.0.14 -> v1.0.15
+- Updating anstyle-parse v1.0.0 -> v1.0.1
+- Updating anstyle-query v1.1.5 -> v1.1.6
+- Updating anstyle-wincon v3.0.11 -> v3.0.12
+- Updating autocfg v1.5.1 -> v1.5.2
+- Removing bitflags v1.3.2
+- Removing bitflags v2.13.1
+- Adding bitflags v2.13.2
+- Updating bollard v0.21.0 -> v0.21.1
+- Updating bstr v1.13.0 -> v1.14.0
+- Updating bumpalo v3.20.3 -> v3.20.4
+- Updating bytes v1.12.1 -> v1.12.2
+- Updating cc v1.4.0 -> v1.15.0
+- Updating cfg-if v1.0.4 -> v1.0.5
+- Updating chrono v0.4.45 -> v0.4.46
+- Updating clap v4.6.5 -> v4.6.10
+- Updating clap_builder v4.6.5 -> v4.6.10
+- Updating clap_complete v4.6.8 -> v4.6.12
+- Updating clap_derive v4.6.4 -> v4.6.9
+- Updating clap_lex v1.1.0 -> v1.1.2
+- Updating clap_mangen v0.3.0 -> v0.3.4
+- Updating colorchoice v1.0.5 -> v1.0.6
+- Updating crc32fast v1.5.0 -> v1.5.6
+- Removing defmt v1.1.1
+- Removing defmt-macros v1.1.1
+- Removing defmt-parser v1.0.0
+- Updating either v1.17.0 -> v1.19.0
+- Updating env_filter v2.0.0 -> v2.1.0
+- Updating env_logger v0.11.11 -> v0.11.13
+- Updating errno v0.3.14 -> v0.3.15
+- Updating find-msvc-tools v0.1.9 -> v0.1.18
+- Updating flate2 v1.1.9 -> v1.1.11
+- Updating form_urlencoded v1.2.2 -> v1.2.3
 - Updating futures-channel v0.3.33 -> v0.3.34
 - Updating futures-core v0.3.33 -> v0.3.34
 - Updating futures-macro v0.3.33 -> v0.3.34
 - Updating futures-sink v0.3.33 -> v0.3.34
-- Updating futures-task v0.3.33 -> v0.3.34
-- Updating futures-util v0.3.33 -> v0.3.34
-- Updating http-body-util v0.1.4 -> v0.1.5
-- Updating hyper v1.11.0 -> v1.11.1
-- Updating icu_collections v2.2.0 -> v2.3.0
-- Updating icu_locale_core v2.2.0 -> v2.3.0
-- Updating icu_normalizer v2.2.0 -> v2.3.0
-- Updating icu_normalizer_data v2.2.0 -> v2.3.0
-- Updating icu_properties v2.2.0 -> v2.3.0
-- Updating icu_properties_data v2.2.0 -> v2.3.0
-- Updating icu_provider v2.2.0 -> v2.3.1
-- Updating js-sys v0.3.103 -> v0.3.104
-- Updating litemap v0.8.2 -> v0.8.3
-- Updating miniz_oxide v0.8.9 -> v0.9.1
-- Updating portable-atomic v1.14.0 -> v1.15.0
-- Updating potential_utf v0.1.5 -> v0.1.6
-- Updating regex-automata v0.4.16 -> v0.4.18
-- Updating syn v3.0.3 -> v3.0.4
-- Updating thiserror v2.0.19 -> v2.0.20
-- Updating thiserror-impl v2.0.19 -> v2.0.20
-- Updating tinystr v0.8.3 -> v0.8.4
-- Updating wasm-bindgen v0.2.126 -> v0.2.127
-- Updating wasm-bindgen-macro v0.2.126 -> v0.2.127
-- Updating wasm-bindgen-macro-support v0.2.126 -> v0.2.127
-- Updating wasm-bindgen-shared v0.2.126 -> v0.2.127
-- Updating writeable v0.6.3 -> v0.6.4
-- Updating zerotrie v0.2.4 -> v0.2.5
-- Updating zerovec v0.11.6 -> v0.11.8
-- ...and 2 more transitive updates
+- ...and 65 more transitive updates
 
 ## [2.0.2] - 2026-08-01
 
