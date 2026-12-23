@@ -5,7 +5,7 @@
 #
 # Usage: scripts/package.sh <rust-target>
 #
-# install.sh depends on this layout; the Installer CI job runs both together.
+# install.sh depends on this layout; the Cross Build CI job runs both together.
 
 set -euo pipefail
 

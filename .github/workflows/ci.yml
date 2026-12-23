@@ -130,7 +130,9 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ──────────────────────────────────────────────
-  # Job 7: Cross-compilation Check
+  # Job 7: Release Builds — build and package every target the way the Release
+  # workflow does, so problems show up here and not halfway through publishing.
+  # Installs the archive too, since install.sh depends on its layout.
   # ──────────────────────────────────────────────
   cross-build:
     name: Cross Build (${{ matrix.target }})
@@ -171,11 +173,21 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
         if: matrix.runner == 'ubuntu-latest'
       - name: Build (cross)
-        run: cross build --target ${{ matrix.target }}
+        run: cross build --release --target ${{ matrix.target }}
         if: matrix.runner == 'ubuntu-latest'
       - name: Build (native)
-        run: cargo build --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }}
         if: matrix.runner != 'ubuntu-latest'
+      - name: Package
+        run: scripts/package.sh ${{ matrix.target }}
+      - name: Install the packaged archive and run it
+        # The targets these runners can execute themselves.
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
+        run: |
+          HOME=$(mktemp -d)
+          export HOME
+          KILLPORT_BASE_URL="file://$PWD" sh install.sh
+          "$HOME/.local/bin/killport" --version
 
   # ──────────────────────────────────────────────
   # Job 8: Documentation
@@ -212,46 +224,14 @@ jobs:
       - run: cargo check --all-targets --locked
 
   # ──────────────────────────────────────────────
-  # Job 10: Installer — install.sh must work with the archives that the
-  # Release workflow publishes, so build one the same way and install it.
-  # ──────────────────────────────────────────────
-  installer:
-    name: Installer (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: installer-${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
-      - run: scripts/package.sh ${{ matrix.target }}
-      - name: Install the packaged archive and run it
-        run: |
-          HOME=$(mktemp -d)
-          export HOME
-          KILLPORT_BASE_URL="file://$PWD" sh install.sh
-          "$HOME/.local/bin/killport" --version
-
-  # ──────────────────────────────────────────────
-  # Job 11: Aggregate gate — the single required status check.
+  # Job 10: Aggregate gate — the single required status check.
   # Branch ruleset and Dependabot auto-merge key off this job,
   # so it must fail unless every job above succeeded.
   # ──────────────────────────────────────────────
   ci-ok:
     name: CI OK
     if: always()
-    needs: [fmt, clippy, test, docker-tests, coverage, audit, cross-build, docs, msrv, installer]
+    needs: [fmt, clippy, test, docker-tests, coverage, audit, cross-build, docs, msrv]
     runs-on: ubuntu-latest
     steps:
       - name: Check that all jobs succeeded
