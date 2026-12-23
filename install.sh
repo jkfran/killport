@@ -1,48 +1,68 @@
-#!/bin/bash
+#!/bin/sh
 
-set -e
+# Installs the latest killport release to ~/.local/bin:
+#
+#   curl -sL https://bit.ly/killport | sh
+#
+# Runs under plain `sh`, so no bash-only syntax.
 
-ARCH=$(uname -m)
-OS=$(uname)
+set -eu
 
-case $OS in
-    Linux)
-        case $ARCH in
-            aarch64) TARGET="aarch64-linux-gnu" ;;
-            arm*) TARGET="arm-linux-gnueabihf" ;;
-            armv7*) TARGET="armv7-linux-gnueabihf" ;;
-            i686) TARGET="i686-linux-gnu" ;;
-            powerpc64le) TARGET="powerpc64le-linux-gnu" ;;
-            s390x) TARGET="s390x-linux-gnu" ;;
-            x86_64) TARGET="x86_64-linux-gnu" ;;
-            *) echo "Error: Unsupported architecture: $ARCH"; exit 1 ;;
-        esac
-    ;;
-    Darwin)
-        case $ARCH in
-            arm64) TARGET="aarch64-apple-darwin" ;;
-            x86_64) TARGET="x86_64-apple-darwin" ;;
-            *) echo "Error: Unsupported architecture: $ARCH"; exit 1 ;;
-        esac
-    ;;
-    *)
-        echo "Error: This script only supports Linux and macOS systems."
-        exit 1
-    ;;
-esac
-
-echo "Detected architecture: $TARGET"
-
-REPO="https://github.com/jkfran/killport"
-LATEST_RELEASE_URL="$REPO/releases/latest/download/killport-$TARGET.tar.gz"
+# Overridden in CI to install a freshly packaged archive.
+BASE_URL="${KILLPORT_BASE_URL:-https://github.com/jkfran/killport/releases/latest/download}"
 INSTALL_DIR="${HOME}/.local/bin"
 
-echo "Downloading killport..."
-curl -sL "$LATEST_RELEASE_URL" -o "/tmp/killport-$TARGET.tar.gz"
+fail() {
+    echo "Error: $1" >&2
+    exit 1
+}
 
-echo "Extracting killport..."
-mkdir -p "${INSTALL_DIR}"
-tar -xzf "/tmp/killport-$TARGET.tar.gz" -C "${INSTALL_DIR}"
+detect_target() {
+    os=$(uname -s)
+    arch=$(uname -m)
+    case "$os/$arch" in
+        Linux/x86_64) echo "x86_64-linux-gnu" ;;
+        Linux/i686) echo "i686-linux-gnu" ;;
+        Linux/aarch64) echo "aarch64-linux-gnu" ;;
+        Linux/armv7*) echo "armv7-linux-gnueabihf" ;;
+        Linux/arm*) echo "arm-linux-gnueabihf" ;;
+        Linux/ppc64le) echo "powerpc64le-linux-gnu" ;;
+        Linux/s390x) echo "s390x-linux-gnu" ;;
+        Darwin/arm64) echo "aarch64-apple-darwin" ;;
+        Darwin/x86_64) echo "x86_64-apple-darwin" ;;
+        *) fail "no prebuilt killport for $os on $arch" ;;
+    esac
+}
 
-echo "killport has been installed to ${INSTALL_DIR}/killport"
-echo "Please ensure ${INSTALL_DIR} is in your PATH."
+# Called on the last line, so a partial download of this script does nothing.
+main() {
+    target=$(detect_target)
+    archive="killport-$target"
+    url="$BASE_URL/$archive.tar.gz"
+
+    # Unpack next to the destination: the binary can be run from there, and the
+    # final move replaces any previous version in a single step.
+    mkdir -p "$INSTALL_DIR"
+    tmp=$(mktemp -d "$INSTALL_DIR/.killport.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    echo "Downloading killport for $target..."
+    curl -fsSL "$url" -o "$tmp/killport.tar.gz" || fail "could not download $url"
+    tar -xzf "$tmp/killport.tar.gz" -C "$tmp" || fail "could not unpack $url"
+
+    # scripts/package.sh defines this layout.
+    binary="$tmp/$archive/killport"
+    [ -f "$binary" ] || fail "no killport binary in $url"
+    version=$("$binary" --version) ||
+        fail "the prebuilt binary does not run on this system; try: cargo install killport"
+    mv -f "$binary" "$INSTALL_DIR/killport"
+
+    echo "Installed $version to $INSTALL_DIR/killport"
+    case ":$PATH:" in
+        *":$INSTALL_DIR:"*) ;;
+        *) echo "Add $INSTALL_DIR to your PATH to use it." ;;
+    esac
+}
+
+main

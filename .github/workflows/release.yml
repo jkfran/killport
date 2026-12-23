@@ -123,27 +123,7 @@ jobs:
         if: runner.os != 'Linux'
 
       - name: Package
-        shell: bash
-        run: |
-          short_target=$(echo "${{ matrix.target }}" | sed 's/-unknown//')
-          staging="killport-${short_target}"
-          mkdir -p "$staging/completions" "$staging/man"
-
-          # Binary
-          if [[ "${{ matrix.target }}" == *"windows"* ]]; then
-            cp "target/${{ matrix.target }}/release/killport.exe" "$staging/"
-          else
-            cp "target/${{ matrix.target }}/release/killport" "$staging/"
-          fi
-
-          # Shell completions and man page from build.rs output
-          out_dir=$(find "target/${{ matrix.target }}/release/build/killport-"*/out -maxdepth 0 -type d 2>/dev/null | head -1)
-          if [ -n "$out_dir" ]; then
-            cp "$out_dir"/completions/* "$staging/completions/" 2>/dev/null || true
-            cp "$out_dir"/man/* "$staging/man/" 2>/dev/null || true
-          fi
-
-          tar czvf "${staging}.tar.gz" "$staging"
+        run: scripts/package.sh ${{ matrix.target }}
 
       - name: Upload release assets
         uses: softprops/action-gh-release@v3
