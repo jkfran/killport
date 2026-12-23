@@ -65,10 +65,16 @@ jobs:
           CURRENT=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
 
-          # If the version in Cargo.toml has no published release yet, a
-          # manual release is in flight; don't bump on top of it.
+          # If the version in Cargo.toml has no published release yet, don't
+          # bump on top of it. That's normal for the hour or so a release takes;
+          # after a day it's stuck, and skipping would hide that every month.
           if ! gh release view "v$CURRENT" --json tagName > /dev/null 2>&1; then
-            echo "Version $CURRENT has no published release yet; skipping."
+            BUMPED_AT=$(git log -1 --format=%ct -G"^version = \"$CURRENT\"" -- Cargo.toml)
+            if [ $(($(date +%s) - BUMPED_AT)) -gt 86400 ]; then
+              echo "::error::v$CURRENT was never released. Check the CI and Release runs on main; nothing ships until it is."
+              exit 1
+            fi
+            echo "Version $CURRENT is still being released; skipping."
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -94,12 +100,24 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Will release v$NEW_VERSION (current v$CURRENT, $NEW_COMMITS commits since ${LAST_TAG:-the beginning})"
 
-      - name: Verify formatting, lints, and tests
+      - name: Install cargo-audit
+        if: steps.decide.outputs.release == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # CI checks all of this again after the push, but by then a bad refresh is
+      # on main as a version that can't be released.
+      - name: Verify formatting, lints, tests, MSRV, and advisories
         if: steps.decide.outputs.release == 'true'
         run: |
           cargo fmt --all -- --check
           cargo clippy --all-targets --all-features -- -D warnings
           cargo test
+          MSRV=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
+          rustup toolchain install "$MSRV" --profile minimal
+          cargo "+$MSRV" check --all-targets --locked
+          cargo audit
 
       - name: Bump version and update changelog
         if: steps.decide.outputs.release == 'true'

@@ -2,13 +2,18 @@ use crate::unix::UnixProcess;
 
 use log::debug;
 use nix::unistd::Pid;
+use procfs::net::{TcpState, UdpState};
 use procfs::process::FDTarget;
 use std::collections::HashSet;
 use std::io::Error;
 
-/// Finds the inodes associated with the specified `port`.
+/// Finds the inodes of the sockets listening on the specified `port`.
 ///
 /// Returns the set of socket inodes for both IPv4 and IPv6, TCP and UDP.
+///
+/// Client sockets are left out: their local port is just a number the OS
+/// picked for an outgoing connection, so matching it would kill an unrelated
+/// program.
 ///
 /// # Arguments
 ///
@@ -23,12 +28,18 @@ fn find_target_inodes(port: u16) -> HashSet<u64> {
     trait NetEntry {
         fn local_address(&self) -> std::net::SocketAddr;
 
+        fn is_listening(&self) -> bool;
+
         fn inode(&self) -> u64;
     }
 
     impl NetEntry for procfs::net::TcpNetEntry {
         fn local_address(&self) -> std::net::SocketAddr {
             self.local_address
+        }
+
+        fn is_listening(&self) -> bool {
+            self.state == TcpState::Listen
         }
 
         fn inode(&self) -> u64 {
@@ -39,6 +50,12 @@ fn find_target_inodes(port: u16) -> HashSet<u64> {
     impl NetEntry for procfs::net::UdpNetEntry {
         fn local_address(&self) -> std::net::SocketAddr {
             self.local_address
+        }
+
+        // UDP has no listening state; its sockets count as clients once
+        // connected to a peer.
+        fn is_listening(&self) -> bool {
+            self.state != UdpState::Established
         }
 
         fn inode(&self) -> u64 {
@@ -55,7 +72,9 @@ fn find_target_inodes(port: u16) -> HashSet<u64> {
             target_inodes.extend(
                 net_entries
                     .into_iter()
-                    .filter(move |net_entry| net_entry.local_address().port() == port)
+                    .filter(move |net_entry| {
+                        net_entry.is_listening() && net_entry.local_address().port() == port
+                    })
                     .map(|net_entry| net_entry.inode()),
             );
         }
@@ -80,7 +99,7 @@ fn process_name(process: &procfs::process::Process) -> Option<String> {
     }
 }
 
-/// Finds the processes associated with the specified `port`.
+/// Finds the processes listening on the specified `port`.
 ///
 /// Returns a `Vec` of native processes.
 ///

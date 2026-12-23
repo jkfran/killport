@@ -7,7 +7,7 @@ use crate::macos::find_target_processes;
 #[cfg(target_os = "windows")]
 use crate::windows::find_target_processes;
 use crate::{cli::Mode, signal::KillportSignal};
-use std::io::Error;
+use std::io::{Error, ErrorKind};
 use tokio::runtime::{Builder, Runtime};
 
 /// Trait for finding native processes on a port (enables mocking in tests).
@@ -89,6 +89,16 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         port: u16,
         mode: Mode,
     ) -> Result<Vec<Box<dyn Killable>>, Error> {
+        // Sockets that were never bound report local port 0, so looking it up
+        // would return unrelated processes. The CLI rejects it too; this guards
+        // library users.
+        if port == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "port 0 is not a valid target",
+            ));
+        }
+
         let mut target_killables: Vec<Box<dyn Killable>> = vec![];
         let containers_available = mode != Mode::Process && self.container_ops.is_available()?;
 
@@ -395,6 +405,16 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].get_type(), KillableType::Container);
         assert_eq!(results[0].get_name(), "nginx");
+    }
+
+    #[test]
+    fn test_find_killables_rejects_port_zero() {
+        let finder = FnProcessFinder {
+            finder: |_| panic!("Port 0 should be rejected before any lookup"),
+        };
+        let kp = Killport::new(finder, no_containers());
+        let result = kp.find_target_killables(0, Mode::Auto);
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::InvalidInput);
     }
 
     #[test]

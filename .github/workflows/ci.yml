@@ -130,7 +130,9 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ──────────────────────────────────────────────
-  # Job 7: Cross-compilation Check
+  # Job 7: Release Builds — build and package every target the way the Release
+  # workflow does, so problems show up here and not halfway through publishing.
+  # Installs the archive too, since install.sh depends on its layout.
   # ──────────────────────────────────────────────
   cross-build:
     name: Cross Build (${{ matrix.target }})
@@ -171,11 +173,21 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
         if: matrix.runner == 'ubuntu-latest'
       - name: Build (cross)
-        run: cross build --target ${{ matrix.target }}
+        run: cross build --release --target ${{ matrix.target }}
         if: matrix.runner == 'ubuntu-latest'
       - name: Build (native)
-        run: cargo build --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }}
         if: matrix.runner != 'ubuntu-latest'
+      - name: Package
+        run: scripts/package.sh ${{ matrix.target }}
+      - name: Install the packaged archive and run it
+        # The targets these runners can execute themselves.
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
+        run: |
+          HOME=$(mktemp -d)
+          export HOME
+          KILLPORT_BASE_URL="file://$PWD" sh install.sh
+          "$HOME/.local/bin/killport" --version
 
   # ──────────────────────────────────────────────
   # Job 8: Documentation

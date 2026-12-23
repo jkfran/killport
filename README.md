@@ -122,6 +122,8 @@ In **auto mode** (default), killport:
 
 Use `--mode process` or `--mode container` to target only one type.
 
+Only processes listening on the port are killed. A program that just has an outgoing connection from that port number is left alone (TCP only on Windows, which doesn't report which UDP sockets are connected).
+
 ## Shell completions
 
 Shell completions are included in release tarballs under `completions/`. To install:
