@@ -1,5 +1,8 @@
 mod utils;
 use regex::bytes::Regex;
+#[cfg(unix)]
+use std::net::UdpSocket;
+use std::net::{TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
 use utils::start_udp_listener;
 use utils::{get_available_port, is_process_alive, start_tcp_listener};
@@ -513,6 +516,58 @@ fn test_exit_code_not_found_with_no_fail() {
 fn test_exit_code_error_invalid_args() {
     let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
     cmd.assert().failure();
+}
+
+// ─── Only Listening Sockets Are Targets ──────────────────────────────────────
+// This test process owns the sockets below, so these tests must use --dry-run.
+
+#[test]
+fn test_outgoing_tcp_connection_is_not_a_target() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_port = server.local_addr().unwrap().port();
+    let client = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+    let client_port = client.local_addr().unwrap().port();
+
+    // Nothing listens on the client's port; the OS picked it for the connection.
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    cmd.args([&client_port.to_string(), "--dry-run"])
+        .assert()
+        .code(2)
+        .stdout(format!("No service found using port {}\n", client_port));
+
+    // The server is still a target while it has an open connection.
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd
+        .args([&server_port.to_string(), "--dry-run"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&command.get_output().stdout);
+    assert!(stdout.contains("Would kill process"), "Got: {}", stdout);
+}
+
+// Windows doesn't report whether a UDP socket is connected to a peer.
+#[cfg(unix)]
+#[test]
+fn test_connected_udp_socket_is_not_a_target() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_port = server.local_addr().unwrap().port();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.connect(("127.0.0.1", server_port)).unwrap();
+    let client_port = client.local_addr().unwrap().port();
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    cmd.args([&client_port.to_string(), "--dry-run"])
+        .assert()
+        .code(2)
+        .stdout(format!("No service found using port {}\n", client_port));
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd
+        .args([&server_port.to_string(), "--dry-run"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&command.get_output().stdout);
+    assert!(stdout.contains("Would kill process"), "Got: {}", stdout);
 }
 
 // ─── Edge Cases ──────────────────────────────────────────────────────────────

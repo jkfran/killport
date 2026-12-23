@@ -17,7 +17,7 @@ use windows_sys::Win32::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_MODULE,
         MIB_TCP6TABLE_OWNER_MODULE, MIB_TCPROW_OWNER_MODULE, MIB_TCPTABLE_OWNER_MODULE,
         MIB_UDP6ROW_OWNER_MODULE, MIB_UDP6TABLE_OWNER_MODULE, MIB_UDPROW_OWNER_MODULE,
-        MIB_UDPTABLE_OWNER_MODULE, TCP_TABLE_OWNER_MODULE_ALL, UDP_TABLE_OWNER_MODULE,
+        MIB_UDPTABLE_OWNER_MODULE, TCP_TABLE_OWNER_MODULE_LISTENER, UDP_TABLE_OWNER_MODULE,
     },
     Networking::WinSock::{AF_INET, AF_INET6},
     System::{
@@ -42,7 +42,7 @@ impl WindowsProcess {
     }
 }
 
-/// Finds the processes associated with the specified `port`.
+/// Finds the processes listening on the specified `port`.
 ///
 /// Returns a `Vec` of native processes.
 ///
@@ -369,8 +369,14 @@ const INET6: AddressFamily = AF_INET6 as u32;
 type TableClassType = i32;
 
 /// TCP class type for the owner to module mappings
-const TCP_TYPE: TableClassType = TCP_TABLE_OWNER_MODULE_ALL;
+///
+/// Listening sockets only: a client's local port is just a number the OS picked
+/// for its outgoing connection, so matching it would kill an unrelated program.
+const TCP_TYPE: TableClassType = TCP_TABLE_OWNER_MODULE_LISTENER;
 /// UDP class type for the owner to module mappings
+///
+/// Unlike the unix scans this includes sockets connected to a peer, because
+/// Windows doesn't report which UDP sockets are.
 const UDP_TYPE: TableClassType = UDP_TABLE_OWNER_MODULE;
 
 /// Trait implemented by extended tables that can
@@ -413,9 +419,9 @@ macro_rules! impl_get_processes {
                 .for_each(|element| {
                     // Convert the port value
                     let local_port: u16 = (element.dwLocalPort as u16).to_be();
-                    // PID 0 ([System Process]) owns TIME_WAIT rows and PID 4
-                    // (System) owns kernel sockets; neither can nor should be
-                    // terminated, and opening PID 0 fails with 0x57.
+                    // PID 0 ([System Process]) and PID 4 (System, which owns
+                    // kernel sockets) can't and shouldn't be terminated, and
+                    // opening PID 0 fails with 0x57.
                     let pid = element.dwOwningPid;
                     if local_port == port && pid != 0 && pid != 4 {
                         pids.insert(pid);

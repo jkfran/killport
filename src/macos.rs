@@ -3,7 +3,7 @@ use crate::unix::UnixProcess;
 use libproc::libproc::bsd_info::BSDInfo;
 use libproc::libproc::file_info::pidfdinfo;
 use libproc::libproc::file_info::{ListFDs, ProcFDType};
-use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind};
+use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind, TcpSIState};
 use libproc::libproc::proc_pid::{listpidinfo, name, pidinfo};
 use libproc::processes::{pids_by_type, ProcFilter};
 use log::debug;
@@ -11,7 +11,37 @@ use nix::unistd::Pid;
 use std::collections::HashSet;
 use std::io;
 
-/// Finds the processes associated with the specified `port`.
+/// Returns the local port `socket` listens on, or `None` for a client socket.
+///
+/// A client's local port is just a number the OS picked for its outgoing
+/// connection, so matching it would kill an unrelated program. UDP has no
+/// listening state; its sockets count as clients once connected to a peer.
+fn listening_port(socket: &SocketFDInfo) -> Option<u16> {
+    // SAFETY: `soi_kind` tells which member of the `soi_proto` union is set.
+    let info = unsafe {
+        match SocketInfoKind::from(socket.psi.soi_kind) {
+            SocketInfoKind::Tcp => {
+                let tcp = socket.psi.soi_proto.pri_tcp;
+                match TcpSIState::from(tcp.tcpsi_state) {
+                    TcpSIState::Listen => tcp.tcpsi_ini,
+                    _ => return None,
+                }
+            }
+            SocketInfoKind::In => {
+                let udp = socket.psi.soi_proto.pri_in;
+                if udp.insi_fport != 0 {
+                    return None;
+                }
+                udp
+            }
+            _ => return None,
+        }
+    };
+
+    Some(u16::from_be(info.insi_lport as u16))
+}
+
+/// Finds the processes listening on the specified `port`.
 ///
 /// Returns a `Vec` of native processes.
 ///
@@ -40,48 +70,25 @@ pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, io::Error> {
                 for fd in fds {
                     if let ProcFDType::Socket = fd.proc_fdtype.into() {
                         if let Ok(socket) = pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd) {
-                            let socket_kind = SocketInfoKind::from(socket.psi.soi_kind);
-                            match socket_kind {
-                                SocketInfoKind::In | SocketInfoKind::Tcp => {
-                                    let local_port = unsafe {
-                                        match socket_kind {
-                                            SocketInfoKind::In => {
-                                                socket.psi.soi_proto.pri_in.insi_lport as u16
-                                            }
-                                            SocketInfoKind::Tcp => {
-                                                socket.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport
-                                                    as u16
-                                            }
-                                            _ => continue,
-                                        }
-                                    };
-                                    if u16::from_be(local_port) == port {
-                                        // The process can exit between socket
-                                        // enumeration and the name lookup; a
-                                        // vanished process must not fail the scan.
-                                        let process_name = match name(pid) {
-                                            Ok(process_name) => process_name,
-                                            Err(e) => {
-                                                debug!(
-                                                    "Skipping PID {}: name lookup failed ({})",
-                                                    pid, e
-                                                );
-                                                continue 'next_process;
-                                            }
-                                        };
-                                        debug!(
-                                            "Found process '{}' with PID {} listening on port {}",
-                                            process_name, pid, port
-                                        );
-                                        seen_pids.insert(pid);
-                                        target_pids.push(UnixProcess::new(
-                                            Pid::from_raw(pid),
-                                            process_name,
-                                        ));
+                            if listening_port(&socket) == Some(port) {
+                                // The process can exit between socket
+                                // enumeration and the name lookup; a
+                                // vanished process must not fail the scan.
+                                let process_name = match name(pid) {
+                                    Ok(process_name) => process_name,
+                                    Err(e) => {
+                                        debug!("Skipping PID {}: name lookup failed ({})", pid, e);
                                         continue 'next_process;
                                     }
-                                }
-                                _ => (),
+                                };
+                                debug!(
+                                    "Found process '{}' with PID {} listening on port {}",
+                                    process_name, pid, port
+                                );
+                                seen_pids.insert(pid);
+                                target_pids
+                                    .push(UnixProcess::new(Pid::from_raw(pid), process_name));
+                                continue 'next_process;
                             }
                         }
                     }
