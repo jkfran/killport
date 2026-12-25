@@ -118,7 +118,7 @@ In **auto mode** (default), killport:
 
 1. Checks if a container runtime is available
 2. If containers are found on the port, kills only the containers (port forwarder processes like `docker-proxy` or `OrbStack Helper` are automatically skipped)
-3. If no containers are found, falls back to killing native processes, but not the ones that all containers depend on, such as Docker Desktop
+3. If no containers are found, falls back to killing native processes, but not the ones that containers or virtual machines depend on, such as Docker Desktop
 
 Use `--mode process` or `--mode container` to target only one type.
 
@@ -136,6 +136,8 @@ For Podman on Linux, start its Docker-compatible API and point `DOCKER_HOST` to 
 systemctl --user enable --now podman.socket
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 ```
+
+The containers of a Podman pod share their ports, so killport can't tell which one uses a port and kills none of them. Use `podman pod stop` instead.
 
 ## Shell completions
 

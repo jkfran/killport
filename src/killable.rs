@@ -12,6 +12,13 @@ pub(crate) const PERMISSION_HINT: &str = if cfg!(windows) {
     "Try again with sudo"
 };
 
+/// Which sockets to look for on a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocols {
+    TcpAndUdp,
+    Tcp,
+}
+
 /// Reports that `port` is in use by something that killport can't or shouldn't kill.
 ///
 /// It's an error if there is nothing else on the port, and a warning otherwise.

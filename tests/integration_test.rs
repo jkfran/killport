@@ -3,10 +3,12 @@ use regex::bytes::Regex;
 #[cfg(unix)]
 use std::net::UdpSocket;
 use std::net::{TcpListener, TcpStream};
+use std::process::Command as SystemCommand;
 #[cfg(target_os = "linux")]
 use utils::start_udp_listener;
 use utils::{
-    create_docker_config, get_available_port, is_process_alive, start_listener, start_tcp_listener,
+    compile_listener, create_docker_config, get_available_port, is_process_alive, start,
+    start_listener, start_tcp_listener,
 };
 
 use tempfile::tempdir;
@@ -244,6 +246,36 @@ fn test_repeated_port_is_only_reported_once() {
     command.success();
 }
 
+#[test]
+fn test_process_with_a_long_name_that_is_not_english() {
+    // macOS cuts this name in the middle of a character.
+    let name = "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{958b}\u{767a}\u{30b5}\u{30fc}\u{30d0}\u{30fc}";
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let binary = compile_listener(tempdir.path(), &[port], "nothing special")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let renamed = tempdir
+        .path()
+        .join(format!("{name}{name}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::rename(binary, &renamed).unwrap();
+    let _child = start(&mut SystemCommand::new(renamed), &[port]);
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.arg(port.to_string()).assert();
+    let stdout = String::from_utf8_lossy(&command.get_output().stdout).to_string();
+    assert!(
+        stdout.starts_with("Successfully killed process '")
+            && stdout.ends_with(&format!("' listening on port {}\n", port)),
+        "Got: {}",
+        stdout
+    );
+    // Windows reports such names in the character set of the system.
+    if cfg!(unix) {
+        assert!(stdout.contains(name), "Got: {}", stdout);
+    }
+    command.success();
+}
+
 // ─── Waiting For The Process To Exit ─────────────────────────────────────────
 
 #[test]
@@ -372,6 +404,37 @@ fn test_port_of_a_process_that_can_not_be_seen() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn test_port_that_systemd_listens_on_for_a_user() {
+    // systemd starts the service on the first connection, and there is none here.
+    let port = get_available_port();
+    let unit = format!("killport-test-{}", port);
+    let started = SystemCommand::new("systemd-run")
+        .args(["--user", "--quiet"])
+        .arg(format!("--unit={}", unit))
+        .arg(format!("--socket-property=ListenStream=127.0.0.1:{}", port))
+        .args(["/bin/sleep", "60"])
+        .output();
+    if !started.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipping: systemd doesn't run services for this user");
+        return;
+    }
+
+    // This must stay a dry run. If killport got it wrong, it would end everything that
+    // the user runs, including the desktop.
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args([&port.to_string(), "--dry-run"]).assert();
+    let _ = SystemCommand::new("systemctl")
+        .args(["--user", "stop", &format!("{}.socket", unit)])
+        .output();
+    command.code(1).stdout("").stderr(format!(
+        "Port {}: In use by systemd, which starts a service when it's needed. \
+         Stop its socket unit instead, which 'systemctl --user list-sockets' shows\n",
+        port
+    ));
+}
+
 #[cfg(windows)]
 #[test]
 fn test_port_of_windows_itself() {
@@ -385,7 +448,7 @@ fn test_port_of_windows_itself() {
          $server.Start(); Start-Sleep 60"
     );
     let _server = utils::MockProcess(
-        std::process::Command::new("powershell")
+        SystemCommand::new("powershell")
             .args(["-NoProfile", "-Command", &script])
             .spawn()
             .unwrap(),
@@ -410,6 +473,41 @@ fn test_port_of_windows_itself() {
 
 // ─── Finding Docker ──────────────────────────────────────────────────────────
 // See container_integration_test.rs for the rest, which needs Docker.
+
+#[cfg(unix)]
+#[test]
+fn test_port_of_a_virtual_machine() {
+    use std::os::unix::process::CommandExt;
+
+    // Lima, which Colima uses, forwards all ports with a single SSH connection. On
+    // Linux, killport recognizes it by its title. On macOS, by its control socket.
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let ssh = tempdir.path().join("ssh");
+    let binary = compile_listener(tempdir.path(), &[port], "has an ssh.sock");
+    std::fs::rename(binary, &ssh).unwrap();
+    let title = format!("ssh: {}/ssh.sock", tempdir.path().display());
+    let child = start(SystemCommand::new(ssh).arg0(&title), &[port]);
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    cmd.arg(port.to_string())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "Port {port}: In use by '{title}', which containers or virtual machines depend on. \
+             Use --mode process to kill it anyway\n"
+        ));
+    assert!(is_process_alive(child.id()));
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    cmd.args([&port.to_string(), "--mode", "process"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "Successfully killed process '{title}' listening on port {port}\n"
+        ));
+}
 
 #[test]
 fn test_docker_on_another_computer_is_ignored() {

@@ -72,13 +72,20 @@ impl Killable for UnixProcess {
     }
 }
 
-/// Whether the process is the one that runs the services of the system.
+/// Whether the process is the one that runs the services of the system or, with
+/// systemd, those of a user.
 ///
 /// It listens for services that only start when they are needed. A signal can make
-/// it reboot the system, or stop working. In a container, PID 1 can be any program.
+/// it reboot the system, or end everything that the user runs.
 fn is_service_manager(process: &UnixProcess) -> bool {
-    process.pid == Pid::from_raw(1)
-        && (cfg!(target_os = "macos") || Path::new("/run/systemd/system").exists())
+    let is_first = process.pid == Pid::from_raw(1);
+    if cfg!(target_os = "macos") {
+        return is_first;
+    }
+    // In a container, PID 1 can be any program.
+    let program = process.name.split_whitespace().next().unwrap_or_default();
+    program.rsplit('/').next() == Some("systemd")
+        || (is_first && Path::new("/run/systemd/system").exists())
 }
 
 /// Completes the search for the processes that listen on `port`.
@@ -101,15 +108,21 @@ pub(crate) fn finish_search(
 ) -> Result<Vec<UnixProcess>, Error> {
     let (managers, processes): (Vec<_>, Vec<_>) =
         processes.into_iter().partition(is_service_manager);
-    let manager = managers.first().map(|_| {
-        let owner = if cfg!(target_os = "macos") {
-            "launchd, which starts a service when it's needed. \
-             Turn off the service instead, in System Settings or with launchctl"
+    let manager = managers.first().map(|manager| {
+        if cfg!(target_os = "macos") {
+            return "launchd, which starts a service when it's needed. \
+                    Turn off the service instead, in System Settings or with launchctl"
+                .to_string();
+        }
+        let user = if manager.pid == Pid::from_raw(1) {
+            ""
         } else {
-            "systemd, which starts a service when it's needed. \
-             Stop its socket unit instead, which 'systemctl list-sockets' shows"
+            " --user"
         };
-        owner.to_string()
+        format!(
+            "systemd, which starts a service when it's needed. \
+             Stop its socket unit instead, which 'systemctl{user} list-sockets' shows"
+        )
     });
     let processes = check_other_owner(port, processes, manager)?;
 
@@ -283,6 +296,29 @@ mod tests {
         let processes = search(&[1, 1234]).unwrap();
         assert_eq!(processes.len(), 1);
         assert_eq!(processes[0].get_pid(), Some(1234));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_finish_search_service_manager_of_a_user() {
+        let search = |name: &str| {
+            let processes = vec![UnixProcess::new(Pid::from_raw(1234), name.to_string())];
+            finish_search(processes, 22, &HashSet::new(), |_| HashSet::new())
+        };
+        let error = search("/usr/lib/systemd/systemd --user").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "In use by systemd, which starts a service when it's needed. \
+             Stop its socket unit instead, which 'systemctl --user list-sockets' shows"
+        );
+        for name in [
+            "/usr/lib/systemd/systemd-resolved",
+            "node /srv/systemd",
+            "/srv/systemd/server",
+            "",
+        ] {
+            assert_eq!(search(name).unwrap().len(), 1, "{name}");
+        }
     }
 
     #[test]

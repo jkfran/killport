@@ -11,16 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A program that uses several of the given ports is reported for each of them. `killport 3000 3001` used to kill it, but then said that nothing was found on the second port and exited with code 2
-- killport no longer says "Successfully killed" while the program is still running. It waits up to 5 seconds until the program has exited, so the port is free when killport is done. If the program is still running, that's an error with exit code 1
+- killport no longer says "Successfully killed" while the program is still running. It waits up to 5 seconds until the program has exited, so the port is free when killport is done. If the program still uses the port after that, it's an error with exit code 1
 - If a port is in use by a process of another user, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
 - killport no longer hangs if Docker doesn't respond. It gives up after 5 seconds and continues with processes, unless you use `--mode container`
-- Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running
+- Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. The containers of a pod share their ports, so killport tells you to stop those yourself
+- On macOS, killport finds programs whose name is long and contains letters such as `é` or `語`. It used to say that nothing was found if macOS had cut the name within such a letter
 
 ### Changed
 - Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill
 - killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
-- In auto mode, killport doesn't kill processes that all containers depend on, such as Docker Desktop or `dockerd`. Use `--mode process` if you want that
-- If a port is held by `systemd` or `launchd` for a service that starts on demand, such as SSH, killport tells you to stop the service. As root, it used to send the signal to `systemd` or `launchd`, and some signals reboot the system
+- In auto mode, killport doesn't kill processes that containers or virtual machines depend on, such as Docker Desktop, the port forwarders of Podman, or the `ssh` that forwards all ports for Colima. Use `--mode process` if you want that
+- If a port is held by `systemd` or `launchd` for a service that starts on demand, such as SSH, killport tells you to stop the service. It used to send them the signal, which can end everything that a user runs or, as root, reboot the system
 - If a process on a port can't be killed, the others on that port still are
 - Building killport needs Rust 1.88 or newer (it was 1.86)
 

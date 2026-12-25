@@ -1,5 +1,6 @@
 mod utils;
 
+use std::net::TcpListener;
 use std::process::Command as SystemCommand;
 use std::time::{Duration, Instant};
 use utils::get_available_port;
@@ -55,6 +56,17 @@ fn wait_for_container(container_id: &str, port: u16, timeout: Duration) -> bool 
         std::thread::sleep(Duration::from_millis(100));
     }
     false
+}
+
+/// Helper: check that the port can be used again. There is no waiting here, because
+/// killport does that.
+fn assert_port_is_free(port: u16) {
+    if let Err(e) = TcpListener::bind(("0.0.0.0", port)) {
+        panic!(
+            "Port {} is still in use after killport is done: {}",
+            port, e
+        );
+    }
 }
 
 /// Helper: force-remove a container (cleanup).
@@ -113,12 +125,11 @@ fn test_kill_container_mode_container() {
         stdout
     );
 
-    // Wait briefly for container to stop
-    std::thread::sleep(Duration::from_secs(1));
     assert!(
         !is_container_running(&container_id),
         "Container should be stopped after kill"
     );
+    assert_port_is_free(port);
 
     remove_container(&container_id);
 }
@@ -145,11 +156,11 @@ fn test_kill_container_mode_auto() {
         stdout
     );
 
-    std::thread::sleep(Duration::from_secs(1));
     assert!(
         !is_container_running(&container_id),
         "Container should be stopped after kill"
     );
+    assert_port_is_free(port);
 
     remove_container(&container_id);
 }
@@ -260,7 +271,6 @@ fn test_kill_container_with_signal() {
         stdout
     );
 
-    std::thread::sleep(Duration::from_secs(1));
     assert!(
         !is_container_running(&container_id),
         "Container should be stopped after SIGKILL"
@@ -323,6 +333,93 @@ fn test_container_on_several_ports() {
          Successfully killed container '{name}' listening on port {}\n",
         ports[0], ports[1]
     ));
+}
+
+#[test]
+#[ignore]
+fn test_container_and_process_on_one_port() {
+    // They can share a port, because the container only uses it for UDP.
+    let port = get_available_port();
+    let name = format!("killport-test-{}", port);
+    let tempdir = tempfile::tempdir().unwrap();
+    let mut child = utils::start_listener(tempdir.path(), &[port], "nothing special");
+    let container_id = run_container(&[
+        "--name",
+        &name,
+        "-p",
+        &format!("{}:80/udp", port),
+        "nginx:alpine",
+    ]);
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.arg(port.to_string()).assert();
+
+    let is_running = is_container_running(&container_id);
+    remove_container(&container_id);
+    let stdout = String::from_utf8_lossy(&command.get_output().stdout).to_string();
+    assert!(
+        stdout.starts_with(&format!(
+            "Successfully killed container '{name}' listening on port {port}\n\
+             Successfully killed process '"
+        )) && stdout.lines().count() == 2,
+        "Got: {}",
+        stdout
+    );
+    command.success().stderr("");
+    assert!(!is_running, "The container should be stopped");
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "The process should be killed"
+    );
+}
+
+#[test]
+#[ignore]
+fn test_containers_in_a_pod() {
+    let version = SystemCommand::new("docker")
+        .arg("version")
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&version.stdout).contains("Podman") {
+        eprintln!("skipping: only Podman has pods");
+        return;
+    }
+    let podman = |args: &[&str]| {
+        let output = SystemCommand::new("podman").args(args).output().unwrap();
+        assert!(output.status.success(), "podman {:?}: {:?}", args, output);
+    };
+    const IMAGE: &str = "docker.io/library/nginx:alpine";
+
+    // The ports belong to the pod, so it isn't known which container uses them. It
+    // could be the database as well.
+    let port = get_available_port();
+    let pod = format!("killport-test-{}", port);
+    let [app, db] = ["app", "db"].map(|name| format!("{pod}-{name}"));
+    let published = format!("{}:80", port);
+    podman(&["pod", "create", "--name", &pod, "-p", &published]);
+    podman(&["run", "-d", "--pod", &pod, "--name", &app, IMAGE]);
+    podman(&[
+        "run", "-d", "--pod", &pod, "--name", &db, IMAGE, "sleep", "60",
+    ]);
+    let is_ready = wait_for_container(&app, port, Duration::from_secs(15));
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.arg(port.to_string()).assert();
+
+    let are_running = [&app, &db].map(|name| is_container_running(name));
+    podman(&["pod", "rm", "-f", &pod]);
+    assert!(is_ready, "The pod did not become ready on port {}", port);
+    assert_eq!(are_running, [true, true]);
+    let stderr = String::from_utf8_lossy(&command.get_output().stderr).to_string();
+    assert!(
+        stderr.starts_with(&format!(
+            "Port {port}: In use by containers that share a network: '"
+        )) && stderr.contains(&format!("'{app}'"))
+            && stderr.contains(&format!("'{db}'")),
+        "Got: {}",
+        stderr
+    );
+    command.code(1).stdout("");
 }
 
 #[cfg(unix)]

@@ -1,11 +1,11 @@
-use crate::container::{is_container_runtime, is_port_forwarder, Container};
-use crate::killable::{check_other_owner, Killable, KillableType};
+use crate::container::{is_container_runtime, is_docker_proxy, Container, FoundContainers};
+use crate::killable::{check_other_owner, Killable, KillableType, Protocols};
 #[cfg(target_os = "linux")]
-use crate::linux::find_target_processes;
+use crate::linux::find_processes;
 #[cfg(target_os = "macos")]
-use crate::macos::find_target_processes;
+use crate::macos::find_processes;
 #[cfg(target_os = "windows")]
-use crate::windows::find_target_processes;
+use crate::windows::find_processes;
 use crate::{cli::Mode, signal::KillportSignal};
 use log::{debug, warn};
 use std::io::{Error, ErrorKind};
@@ -25,6 +25,11 @@ pub trait ProcessFinder {
     /// Finds the processes on `port`. It's an error if the port is in use, but only
     /// by processes that can't be seen.
     fn find_target_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error>;
+
+    /// Does the same, but leaves out processes that only use `port` for UDP.
+    fn find_tcp_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
+        self.find_target_processes(port)
+    }
 }
 
 /// Trait for container runtime operations (enables mocking in tests).
@@ -33,6 +38,13 @@ pub trait ContainerOps {
     /// can't be used.
     fn is_available(&self) -> Result<bool, Error>;
     fn find_target_containers(&self, port: u16) -> Result<Vec<Container>, Error>;
+    /// Finds the containers on `port`, and how they use it.
+    fn find_containers_on_port(&self, port: u16) -> Result<FoundContainers, Error> {
+        Ok(FoundContainers {
+            containers: self.find_target_containers(port)?,
+            ..Default::default()
+        })
+    }
     /// Sends `signal` to the container. Returns `false` if it was already gone.
     fn kill_container(&self, name: &str, signal: KillportSignal) -> Result<bool, Error>;
     /// Whether the container is still running. It can take a while to stop after
@@ -45,13 +57,23 @@ pub trait ContainerOps {
 /// Real implementation of ProcessFinder that calls the platform-specific functions.
 pub struct NativeProcessFinder;
 
-impl ProcessFinder for NativeProcessFinder {
-    fn find_target_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
-        let processes = find_target_processes(port)?;
+impl NativeProcessFinder {
+    fn find(port: u16, protocols: Protocols) -> Result<Vec<Box<dyn Killable>>, Error> {
+        let processes = find_processes(port, protocols)?;
         Ok(processes
             .into_iter()
             .map(|p| Box::new(p) as Box<dyn Killable>)
             .collect())
+    }
+}
+
+impl ProcessFinder for NativeProcessFinder {
+    fn find_target_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
+        Self::find(port, Protocols::TcpAndUdp)
+    }
+
+    fn find_tcp_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
+        Self::find(port, Protocols::Tcp)
     }
 }
 
@@ -75,6 +97,10 @@ impl ContainerOps for RealContainerOps {
 
     fn find_target_containers(&self, port: u16) -> Result<Vec<Container>, Error> {
         Container::find_target_containers(&self.rt, port)
+    }
+
+    fn find_containers_on_port(&self, port: u16) -> Result<FoundContainers, Error> {
+        Container::find_on_port(&self.rt, port)
     }
 
     fn kill_container(&self, name: &str, signal: KillportSignal) -> Result<bool, Error> {
@@ -299,14 +325,9 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         // Find containers first — if any are found, native processes on the same port
         // are port forwarders (docker-proxy, OrbStack Helper, etc.) and must be skipped.
         if let Containers::Available = containers {
-            match self.container_ops.find_target_containers(port) {
-                Ok(found) if !found.is_empty() => {
-                    return Ok(found
-                        .into_iter()
-                        .map(|container| Box::new(container) as Box<dyn Killable>)
-                        .collect());
-                }
-                Ok(_) => {}
+            match self.container_ops.find_containers_on_port(port) {
+                Ok(found) if found.containers.is_empty() && found.sharing.is_empty() => {}
+                Ok(found) => return self.find_besides_containers(port, mode, found),
                 Err(e) => *containers = containers_unknown(e, mode),
             }
         }
@@ -321,21 +342,41 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         if mode == Mode::Process {
             return Ok(processes);
         }
-
-        // Containers must not go down by accident. The one that uses this port can
-        // be missing, because it belongs to another container runtime, for example.
+        // Without a container, a docker-proxy is a leftover.
         let is_unknown = matches!(containers, Containers::Unknown(_));
-        let (protected, others): (Vec<_>, Vec<_>) = processes.into_iter().partition(|process| {
-            let name = process.get_name();
-            is_container_runtime(&name) || (is_unknown && is_port_forwarder(&name))
-        });
-        let owner = protected.first().map(|process| {
+        protect_containers(port, processes, |name| is_unknown && is_docker_proxy(name))
+    }
+
+    /// Completes the search on a port that containers use.
+    fn find_besides_containers(
+        &self,
+        port: u16,
+        mode: Mode,
+        found: FoundContainers,
+    ) -> Result<Vec<Box<dyn Killable>>, Error> {
+        let mut targets: Vec<Box<dyn Killable>> = Vec::new();
+        for container in found.containers {
+            targets.push(Box::new(container));
+        }
+
+        // This can't be the process that forwards the port, because it uses TCP.
+        if found.leaves_tcp && mode == Mode::Auto {
+            let processes = self.process_finder.find_tcp_processes(port);
+            match processes.and_then(|found| protect_containers(port, found, is_docker_proxy)) {
+                Ok(processes) => targets.extend(processes),
+                Err(e) => warn!("Port {port}: {e}"),
+            }
+        }
+
+        let sharing: Vec<String> = found.sharing.iter().map(|n| format!("'{n}'")).collect();
+        let owner = (!sharing.is_empty()).then(|| {
             format!(
-                "'{}', which containers depend on. Use --mode process to kill it anyway",
-                process.get_name()
+                "containers that share a network: {}. \
+                 killport can't tell which one uses the port, so stop them yourself",
+                sharing.join(", ")
             )
         });
-        check_other_owner(port, others, owner)
+        check_other_owner(port, targets, owner)
     }
 
     /// Sends `signal` to all targets, and waits for them to exit.
@@ -385,15 +426,22 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         };
 
         let mut pause = Duration::from_millis(5);
-        while self.is_running(&*target.killable)? {
+        loop {
+            let is_running = self.is_running(&*target.killable)?;
+            if !is_running && !self.is_forwarded(target) {
+                return Ok(Outcome::Killed);
+            }
             let left = limit.saturating_sub(started.elapsed());
             if left.is_zero() {
-                return self.still_running(target, signal, limit);
+                return if is_running {
+                    self.still_running(target, signal, limit)
+                } else {
+                    Ok(Outcome::Killed)
+                };
             }
             thread::sleep(pause.min(left));
             pause = (pause * 2).min(Duration::from_millis(100));
         }
-        Ok(Outcome::Killed)
     }
 
     /// Decides what it means that the target is still running.
@@ -433,6 +481,17 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         }
     }
 
+    /// Whether the port of a container is still open, although the container is gone.
+    /// The process that forwards it can take a few seconds to notice.
+    fn is_forwarded(&self, target: &FoundTarget) -> bool {
+        let is_forwarder = |name: &str| is_container_runtime(name) || is_docker_proxy(name);
+        target.killable.get_type() == KillableType::Container
+            && target.ports.iter().any(|port| {
+                let processes = self.process_finder.find_target_processes(*port);
+                processes.is_ok_and(|found| found.iter().any(|p| is_forwarder(&p.get_name())))
+            })
+    }
+
     /// Whether the target still uses any of the ports it was found on, as far as
     /// killport can tell.
     fn uses_its_ports(&self, target: &FoundTarget) -> bool {
@@ -450,6 +509,28 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
             },
         )
     }
+}
+
+/// Leaves out the processes that containers depend on, so that they don't go down by
+/// accident. The container that uses the port can be unknown, because it belongs to
+/// another container runtime, for example.
+fn protect_containers(
+    port: u16,
+    processes: Vec<Box<dyn Killable>>,
+    is_also_protected: impl Fn(&str) -> bool,
+) -> Result<Vec<Box<dyn Killable>>, Error> {
+    let (protected, others): (Vec<_>, Vec<_>) = processes.into_iter().partition(|process| {
+        let name = process.get_name();
+        is_container_runtime(&name) || is_also_protected(&name)
+    });
+    let owner = protected.first().map(|process| {
+        format!(
+            "'{}', which containers or virtual machines depend on. \
+             Use --mode process to kill it anyway",
+            process.get_name()
+        )
+    });
+    check_other_owner(port, others, owner)
 }
 
 /// Whether both are the same process or container.
@@ -879,24 +960,113 @@ mod tests {
         for runtime in [Ok(true), Ok(false), no_answer] {
             assert_eq!(
                 find(backend, runtime, Mode::Auto),
-                "In use by 'com.docker.backend', which containers depend on. \
-                 Use --mode process to kill it anyway"
+                "In use by 'com.docker.backend', which containers or virtual machines \
+                 depend on. Use --mode process to kill it anyway"
             );
             assert_eq!(find(backend, runtime, Mode::Process), "com.docker.backend");
         }
         let both = &["com.docker.backend", "node"];
         assert_eq!(find(both, Ok(true), Mode::Auto), "node");
 
-        // It belongs to one container, but that one should be killed instead.
+        // It's a leftover, unless Docker can't be asked about its container.
         let proxy = &["docker-proxy"];
         assert_eq!(find(proxy, Ok(true), Mode::Auto), "docker-proxy");
         assert_eq!(find(proxy, Ok(false), Mode::Auto), "docker-proxy");
         assert_eq!(find(proxy, no_answer, Mode::Process), "docker-proxy");
         assert_eq!(
             find(proxy, no_answer, Mode::Auto),
-            "In use by 'docker-proxy', which containers depend on. \
+            "In use by 'docker-proxy', which containers or virtual machines depend on. \
              Use --mode process to kill it anyway"
         );
+    }
+
+    #[test]
+    fn test_find_killables_besides_containers() {
+        struct Containers(&'static [&'static str], &'static [&'static str], bool);
+        impl ContainerOps for Containers {
+            fn is_available(&self) -> Result<bool, Error> {
+                Ok(true)
+            }
+            fn find_target_containers(&self, _: u16) -> Result<Vec<Container>, Error> {
+                panic!("This doesn't tell how they use the port")
+            }
+            fn find_containers_on_port(&self, _: u16) -> Result<FoundContainers, Error> {
+                let name = |name: &&str| name.to_string();
+                Ok(FoundContainers {
+                    containers: self
+                        .0
+                        .iter()
+                        .map(name)
+                        .map(|name| Container { name })
+                        .collect(),
+                    sharing: self.1.iter().map(name).collect(),
+                    leaves_tcp: self.2,
+                })
+            }
+            fn kill_container(&self, _: &str, _: KillportSignal) -> Result<bool, Error> {
+                Ok(true)
+            }
+        }
+        struct TcpProcess(&'static str);
+        impl ProcessFinder for TcpProcess {
+            fn find_target_processes(&self, _: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
+                panic!("This can find the process that forwards the UDP port")
+            }
+            fn find_tcp_processes(&self, _: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
+                match self.0 {
+                    "" => Ok(vec![]),
+                    "hidden" => Err(ErrorKind::PermissionDenied.into()),
+                    name => Ok(vec![Box::new(MockKillable::process(name))]),
+                }
+            }
+        }
+        let find = |process, containers, mode| {
+            let kp = Killport::new(TcpProcess(process), containers);
+            match kp.find_target_killables(8080, mode) {
+                Ok(found) => {
+                    let names: Vec<String> = found.iter().map(|p| p.get_name()).collect();
+                    names.join(", ")
+                }
+                Err(e) => e.to_string(),
+            }
+        };
+
+        // Only UDP is published, so a process can use the port for TCP.
+        let dns = || Containers(&["dns"], &[], true);
+        assert_eq!(find("node", dns(), Mode::Auto), "dns, node");
+        assert_eq!(find("node", dns(), Mode::Container), "dns");
+        for process in ["", "hidden", "com.docker.backend", "docker-proxy"] {
+            assert_eq!(find(process, dns(), Mode::Auto), "dns", "{process}");
+        }
+        let web = Containers(&["web"], &[], false);
+        assert_eq!(find("node", web, Mode::Auto), "web");
+
+        // Nothing is killed if it isn't clear which container uses the port.
+        let shared = "In use by containers that share a network: 'app', 'db'. \
+                      killport can't tell which one uses the port, so stop them yourself";
+        for mode in [Mode::Auto, Mode::Container] {
+            let pod = Containers(&[], &["app", "db"], false);
+            assert_eq!(find("node", pod, mode), shared);
+        }
+        let web_and_pod = Containers(&["web"], &["app", "db"], false);
+        assert_eq!(find("node", web_and_pod, Mode::Auto), "web");
+    }
+
+    #[test]
+    fn test_native_process_finder_protocols() {
+        let find = |port: u16| {
+            let processes = NativeProcessFinder.find_target_processes(port).unwrap();
+            let tcp_processes = NativeProcessFinder.find_tcp_processes(port).unwrap();
+            (processes.len(), tcp_processes.len())
+        };
+        // Other tests can use the same port for the other protocol.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            assert_eq!(find(port), (1, 1));
+            drop(tcp);
+            assert_eq!(find(port), (1, 0));
+        }
     }
 
     // ─── Orchestration Tests: kill_service_by_port ───────────────────────
@@ -1364,6 +1534,40 @@ mod tests {
             "Sent SIGTERM to container 'db', but it's still running 0 seconds later. \
              Run killport without --signal to force it to stop"
         );
+    }
+
+    #[test]
+    fn test_kill_services_waits_until_the_port_is_closed() {
+        // How often the port is looked up, if this is what uses it the first times
+        let lookups = |process: &'static str, times: usize| {
+            let lookups = Cell::new(0);
+            let finder = FnProcessFinder {
+                finder: |_| {
+                    lookups.set(lookups.get() + 1);
+                    let found = (lookups.get() <= times).then(|| MockKillable::process(process));
+                    Ok(found.into_iter().map(|p| Box::new(p) as _).collect())
+                },
+            };
+            let mut kp = Killport::new(finder, with_containers(vec!["nginx".to_string()]));
+            kp.exit_timeout = Duration::from_millis(300);
+            for mode in [Mode::Auto, Mode::Container] {
+                lookups.set(0);
+                let results = kp.kill_services_by_ports(&[1], signal(), mode, false);
+                assert_eq!(describe(results), "1: nginx Killed");
+            }
+            lookups.get()
+        };
+        for forwarder in [
+            "OrbStack Helper",
+            "docker-proxy",
+            "ssh: /x/_lima/y/ssh.sock",
+        ] {
+            assert_eq!(lookups(forwarder, 3), 4, "{forwarder}");
+        }
+        // The container is gone, even if its port stays open.
+        assert!(lookups("OrbStack Helper", usize::MAX) > 4);
+        // Another program on the port has nothing to do with the container.
+        assert_eq!(lookups("postgres", usize::MAX), 1);
     }
 
     #[test]

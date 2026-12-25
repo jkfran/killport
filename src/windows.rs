@@ -1,4 +1,4 @@
-use crate::killable::{check_other_owner, Killable, KillableType, PERMISSION_HINT};
+use crate::killable::{check_other_owner, Killable, KillableType, Protocols, PERMISSION_HINT};
 use log::info;
 use std::{
     alloc::{alloc, dealloc, Layout},
@@ -58,6 +58,11 @@ impl WindowsProcess {
 ///
 /// * `port` - Target port number
 pub fn find_target_processes(port: u16) -> Result<Vec<WindowsProcess>> {
+    find_processes(port, Protocols::TcpAndUdp)
+}
+
+/// Does the same, but can be limited to TCP.
+pub(crate) fn find_processes(port: u16, protocols: Protocols) -> Result<Vec<WindowsProcess>> {
     let lookup_table: ProcessLookupTable = ProcessLookupTable::create()?;
     let mut pids: HashSet<u32> = HashSet::new();
 
@@ -68,11 +73,13 @@ pub fn find_target_processes(port: u16) -> Result<Vec<WindowsProcess>> {
         // Find processes in the TCP IPv6 table
         use_extended_table::<MIB_TCP6TABLE_OWNER_MODULE>(port, &mut pids)?;
 
-        // Find processes in the UDP IPv4 table
-        use_extended_table::<MIB_UDPTABLE_OWNER_MODULE>(port, &mut pids)?;
+        if protocols == Protocols::TcpAndUdp {
+            // Find processes in the UDP IPv4 table
+            use_extended_table::<MIB_UDPTABLE_OWNER_MODULE>(port, &mut pids)?;
 
-        // Find processes in the UDP IPv6 table
-        use_extended_table::<MIB_UDP6TABLE_OWNER_MODULE>(port, &mut pids)?;
+            // Find processes in the UDP IPv6 table
+            use_extended_table::<MIB_UDP6TABLE_OWNER_MODULE>(port, &mut pids)?;
+        }
 
         // The System process can't and shouldn't be terminated.
         let is_system = pids.remove(&SYSTEM_PID);

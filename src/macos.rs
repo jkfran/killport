@@ -1,16 +1,17 @@
+use crate::killable::Protocols;
 use crate::unix::{finish_search, UnixProcess};
 
 use libproc::libproc::bsd_info::BSDInfo;
 use libproc::libproc::file_info::pidfdinfo;
-use libproc::libproc::file_info::{ListFDs, ProcFDType};
+use libproc::libproc::file_info::{ListFDs, ProcFDInfo, ProcFDType};
 use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind, TcpSIState};
-use libproc::libproc::proc_pid::{listpidinfo, name, pidinfo};
+use libproc::libproc::proc_pid::{listpidinfo, pidinfo};
 use libproc::processes::{pids_by_type, ProcFilter};
 use log::debug;
-use nix::libc::sysctlbyname;
+use nix::libc::{sysctlbyname, SZOMB};
 use nix::unistd::Pid;
 use std::collections::HashSet;
-use std::ffi::CStr;
+use std::ffi::{c_char, CStr};
 use std::io;
 use std::ptr::null_mut;
 
@@ -19,7 +20,7 @@ use std::ptr::null_mut;
 /// A client's local port is just a number the OS picked for its outgoing
 /// connection, so matching it would kill an unrelated program. UDP has no
 /// listening state; its sockets count as clients once connected to a peer.
-fn listening_port(socket: &SocketFDInfo) -> Option<u16> {
+fn listening_port(socket: &SocketFDInfo, protocols: Protocols) -> Option<u16> {
     // SAFETY: `soi_kind` tells which member of the `soi_proto` union is set.
     let info = unsafe {
         match SocketInfoKind::from(socket.psi.soi_kind) {
@@ -30,7 +31,7 @@ fn listening_port(socket: &SocketFDInfo) -> Option<u16> {
                     _ => return None,
                 }
             }
-            SocketInfoKind::In => {
+            SocketInfoKind::In if protocols == Protocols::TcpAndUdp => {
                 let udp = socket.psi.soi_proto.pri_in;
                 if udp.insi_fport != 0 {
                     return None;
@@ -76,7 +77,7 @@ fn read_sysctl(name: &CStr) -> Option<Vec<u8>> {
 ///
 /// libproc only shows the sockets of the user's own processes. This list, which
 /// `netstat` uses too, has everyone's, but not which process they belong to.
-fn find_listening_sockets(port: u16) -> HashSet<u64> {
+fn find_listening_sockets(port: u16, protocols: Protocols) -> HashSet<u64> {
     // The entries are a `struct xtcpcb64` (netinet/tcp_var.h), which contains a
     // `struct xinpcb64` (netinet/in_pcb.h), or just the latter for UDP. Both
     // start with their size. These are the offsets of the fields used here.
@@ -113,6 +114,9 @@ fn find_listening_sockets(port: u16) -> HashSet<u64> {
         (c"net.inet.tcp.pcblist64", true),
         (c"net.inet.udp.pcblist64", false),
     ] {
+        if !is_tcp && protocols == Protocols::Tcp {
+            continue;
+        }
         let list = read_sysctl(name).unwrap_or_default();
         let mut rest = list.as_slice();
         while let Some(size @ 1..) = read(rest, 0).map(u32::from_ne_bytes) {
@@ -129,10 +133,58 @@ fn find_listening_sockets(port: u16) -> HashSet<u64> {
 
 /// Whether the process is still running.
 ///
-/// This stops being the case when it exits. Its parent may take longer to collect
-/// it, but its files and sockets are closed by then.
+/// This stops being the case when it has exited. Its parent may take longer to
+/// collect it, but its files and sockets are closed by then.
 pub(crate) fn is_running(pid: Pid) -> bool {
-    pidinfo::<BSDInfo>(pid.as_raw(), 0).is_ok()
+    // The 1 asks for processes that are exiting, too. That can take a moment if they
+    // use a lot of memory, and their ports are still in use until then.
+    pidinfo::<BSDInfo>(pid.as_raw(), 1).is_ok_and(|info| info.pbi_status != SZOMB)
+}
+
+/// Converts a text from the system, which cuts long ones, even within a character.
+fn to_text(chars: &[c_char]) -> String {
+    let bytes = chars.iter().map(|c| *c as u8);
+    let bytes: Vec<u8> = bytes.take_while(|byte| *byte != 0).collect();
+    let text = String::from_utf8_lossy(&bytes);
+    text.trim_end_matches(char::REPLACEMENT_CHARACTER)
+        .to_string()
+}
+
+/// Returns the path that a Unix socket is bound to.
+fn unix_socket_path(socket: &SocketFDInfo) -> Option<String> {
+    match SocketInfoKind::from(socket.psi.soi_kind) {
+        SocketInfoKind::Un => {
+            // SAFETY: `soi_kind` tells which member of the `soi_proto` union is set.
+            // The address of a Unix socket is always a `sockaddr_un`.
+            let address = unsafe { socket.psi.soi_proto.pri_un.unsi_addr.ua_sun };
+            Some(to_text(&address.sun_path))
+        }
+        _ => None,
+    }
+}
+
+/// Returns a display name for the process, or `None` if it's gone.
+///
+/// An `ssh` that Lima started also gets the path of its control socket, which is in
+/// its title on Linux. This way, it can be told apart from other connections.
+fn process_name(pid: i32, fds: &[ProcFDInfo]) -> Option<String> {
+    let info = pidinfo::<BSDInfo>(pid, 0).ok()?;
+    let name = match to_text(&info.pbi_name) {
+        name if name.is_empty() => to_text(&info.pbi_comm),
+        name => name,
+    };
+    if name == "ssh" {
+        for fd in fds {
+            let path = pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd)
+                .ok()
+                .and_then(|socket| unix_socket_path(&socket));
+            // The rest of the file name is random.
+            if let Some((folder, _)) = path.as_deref().and_then(|p| p.split_once("/ssh.sock.")) {
+                return Some(format!("ssh: {folder}/ssh.sock"));
+            }
+        }
+    }
+    Some(name)
 }
 
 /// Finds the processes listening on the specified `port`.
@@ -144,8 +196,16 @@ pub(crate) fn is_running(pid: Pid) -> bool {
 ///
 /// * `port` - Target port number
 pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, io::Error> {
+    find_processes(port, Protocols::TcpAndUdp)
+}
+
+/// Does the same, but can be limited to TCP.
+pub(crate) fn find_processes(
+    port: u16,
+    protocols: Protocols,
+) -> Result<Vec<UnixProcess>, io::Error> {
     let mut target_pids: Vec<UnixProcess> = vec![];
-    let mut unseen_sockets = find_listening_sockets(port);
+    let mut unseen_sockets = find_listening_sockets(port, protocols);
     let mut seen_pids: HashSet<i32> = HashSet::new();
 
     if let Ok(procs) = pids_by_type(ProcFilter::All) {
@@ -164,15 +224,13 @@ pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, io::Error> {
             // Go through all of its sockets, because several can match (dup'd
             // sockets, multiple protocols on one port).
             let mut is_listening = false;
-            let fds = listpidinfo::<ListFDs>(pid, max_fds);
-            if let Ok(fds) = fds {
-                for fd in fds {
-                    if let ProcFDType::Socket = fd.proc_fdtype.into() {
-                        if let Ok(socket) = pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd) {
-                            if listening_port(&socket) == Some(port) {
-                                unseen_sockets.remove(&socket.psi.soi_so);
-                                is_listening = true;
-                            }
+            let fds = listpidinfo::<ListFDs>(pid, max_fds).unwrap_or_default();
+            for fd in &fds {
+                if let ProcFDType::Socket = fd.proc_fdtype.into() {
+                    if let Ok(socket) = pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd) {
+                        if listening_port(&socket, protocols) == Some(port) {
+                            unseen_sockets.remove(&socket.psi.soi_so);
+                            is_listening = true;
                         }
                     }
                 }
@@ -181,22 +239,24 @@ pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, io::Error> {
             if is_listening {
                 // The process can exit between socket enumeration and the name
                 // lookup; a vanished process must not fail the scan.
-                match name(pid) {
-                    Ok(process_name) => {
+                match process_name(pid, &fds) {
+                    Some(name) => {
                         debug!(
                             "Found process '{}' with PID {} listening on port {}",
-                            process_name, pid, port
+                            name, pid, port
                         );
                         seen_pids.insert(pid);
-                        target_pids.push(UnixProcess::new(Pid::from_raw(pid), process_name));
+                        target_pids.push(UnixProcess::new(Pid::from_raw(pid), name));
                     }
-                    Err(e) => debug!("Skipping PID {}: name lookup failed ({})", pid, e),
+                    None => debug!("Skipping PID {}: it's gone", pid),
                 }
             }
         }
     }
 
-    finish_search(target_pids, port, &unseen_sockets, find_listening_sockets)
+    finish_search(target_pids, port, &unseen_sockets, |port| {
+        find_listening_sockets(port, protocols)
+    })
 }
 
 #[cfg(test)]
@@ -362,6 +422,21 @@ mod tests {
     }
 
     #[test]
+    fn test_to_text() {
+        let text = |bytes: &[u8]| {
+            let chars: Vec<c_char> = bytes.iter().map(|byte| *byte as c_char).collect();
+            to_text(&chars)
+        };
+        assert_eq!(text(b"node\0garbage"), "node");
+        assert_eq!(text(b"\0"), "");
+        // There is no zero at the end if the text is as long as it can be.
+        assert_eq!(text(b"node"), "node");
+        // The last character of this name has two bytes.
+        assert_eq!(text("caf\u{e9}".as_bytes()), "caf\u{e9}");
+        assert_eq!(text(&"caf\u{e9}".as_bytes()[..4]), "caf");
+    }
+
+    #[test]
     fn test_find_listening_sockets() {
         // Both lists have to use the same IDs, or killport would think that the
         // user's own sockets belong to someone else.
@@ -370,25 +445,26 @@ mod tests {
             pidfdinfo::<SocketFDInfo>(pid, fd).unwrap().psi.soi_so
         }
         use std::os::fd::AsRawFd;
+        const ALL: Protocols = Protocols::TcpAndUdp;
 
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let tcp = TcpListener::bind(address).unwrap();
             let port = tcp.local_addr().unwrap().port();
-            assert!(find_listening_sockets(port).contains(&id(tcp.as_raw_fd())));
+            assert!(find_listening_sockets(port, ALL).contains(&id(tcp.as_raw_fd())));
 
             let udp = UdpSocket::bind(address).unwrap();
             let port = udp.local_addr().unwrap().port();
-            assert!(find_listening_sockets(port).contains(&id(udp.as_raw_fd())));
+            assert!(find_listening_sockets(port, ALL).contains(&id(udp.as_raw_fd())));
 
             // Sockets that are connected to a peer don't count.
             let client = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
             let port = client.local_addr().unwrap().port();
-            assert!(!find_listening_sockets(port).contains(&id(client.as_raw_fd())));
+            assert!(!find_listening_sockets(port, ALL).contains(&id(client.as_raw_fd())));
 
             let client = UdpSocket::bind(address).unwrap();
             client.connect(udp.local_addr().unwrap()).unwrap();
             let port = client.local_addr().unwrap().port();
-            assert!(!find_listening_sockets(port).contains(&id(client.as_raw_fd())));
+            assert!(!find_listening_sockets(port, ALL).contains(&id(client.as_raw_fd())));
         }
     }
 

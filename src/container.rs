@@ -1,6 +1,7 @@
 use crate::killable::PERMISSION_HINT;
 use crate::signal::KillportSignal;
 use bollard::errors::Error as DockerError;
+use bollard::models::{ContainerSummary, PortSummary, PortSummaryTypeEnum};
 use bollard::query_parameters::{
     InspectContainerOptions, KillContainerOptions, ListContainersOptions,
 };
@@ -24,6 +25,62 @@ pub struct Container {
     pub name: String,
 }
 
+/// What the container runtime knows about a port.
+#[derive(Default)]
+#[non_exhaustive]
+pub struct FoundContainers {
+    /// The containers that publish the port.
+    pub containers: Vec<Container>,
+    /// The names of containers that publish the port together, because they share a
+    /// network, like those in a Podman pod. It isn't known which of them uses it.
+    pub sharing: Vec<String>,
+    /// Whether another program can use the port for TCP, because all of these
+    /// containers publish it for something else.
+    pub leaves_tcp: bool,
+}
+
+impl FoundContainers {
+    /// Picks the containers that publish `port` from a list.
+    fn new(list: &[ContainerSummary], port: u16) -> Self {
+        let published: Vec<(&str, Vec<&PortSummary>)> = list
+            .iter()
+            .filter_map(|container| {
+                let ports = container.ports.iter().flatten();
+                let ports: Vec<_> = ports.filter(|p| p.public_port == Some(port)).collect();
+                if ports.is_empty() {
+                    return None;
+                }
+                // Links from other containers are listed as names too: "/web/db".
+                let names = container.names.iter().flatten();
+                let mut names = names.map(|name| name.trim_start_matches('/'));
+                Some((names.find(|name| !name.contains('/'))?, ports))
+            })
+            .collect();
+
+        let mut found = Self {
+            leaves_tcp: published.iter().flat_map(|(_, ports)| ports).all(|p| {
+                let udp_or_sctp = [PortSummaryTypeEnum::UDP, PortSummaryTypeEnum::SCTP];
+                p.typ.is_some_and(|typ| udp_or_sctp.contains(&typ))
+            }),
+            ..Self::default()
+        };
+        for (i, (name, ports)) in published.iter().enumerate() {
+            // Only containers that share a network can publish the same port of the
+            // same address.
+            let is_sharing = published.iter().enumerate().any(|(j, (_, other_ports))| {
+                i != j && ports.iter().any(|port| other_ports.contains(port))
+            });
+            let name = name.to_string();
+            if is_sharing {
+                found.sharing.push(name);
+            } else {
+                found.containers.push(Container { name });
+            }
+        }
+        found
+    }
+}
+
 impl Container {
     /// Kill the container by name.
     ///
@@ -41,8 +98,14 @@ impl Container {
         })
     }
 
-    /// Finds the containers associated with the specified `port`.
+    /// Finds the containers associated with the specified `port`, except for those
+    /// that share a network. See [`Container::find_on_port`] for all of them.
     pub fn find_target_containers(rt: &Runtime, port: u16) -> Result<Vec<Self>, Error> {
+        Ok(Self::find_on_port(rt, port)?.containers)
+    }
+
+    /// Finds the containers associated with the specified `port`, and how they use it.
+    pub fn find_on_port(rt: &Runtime, port: u16) -> Result<FoundContainers, Error> {
         // This gets all containers that are running. Docker could look for the port
         // by itself, but Podman can't.
         let containers = match ask(rt, RESPONSE_TIMEOUT, |docker| async move {
@@ -51,28 +114,12 @@ impl Container {
             Ok(containers) => containers,
             Err(e) if is_not_running(&e) => {
                 debug!("Container runtime not available: {}", e);
-                return Ok(vec![]);
+                return Ok(FoundContainers::default());
             }
             Err(e) => return Err(e),
         };
 
-        Ok(containers
-            .iter()
-            .filter(|container| {
-                let mut ports = container.ports.iter().flatten();
-                ports.any(|published| published.public_port == Some(port))
-            })
-            .filter_map(|container| {
-                // Links from other containers are listed as names too: "/web/db".
-                let names = container.names.iter().flatten();
-                let mut names = names.map(|name| name.trim_start_matches('/'));
-                names
-                    .find(|name| !name.contains('/'))
-                    .map(|name| Container {
-                        name: name.to_string(),
-                    })
-            })
-            .collect())
+        Ok(FoundContainers::new(&containers, port))
     }
 
     /// Whether the container is still running.
@@ -175,26 +222,32 @@ fn is_not_running(error: &Error) -> bool {
     )
 }
 
-/// Whether all containers depend on this process, because it runs them or forwards
-/// their ports.
+/// Whether containers or virtual machines depend on this process, because it runs them
+/// or forwards their ports.
 pub(crate) fn is_container_runtime(process_name: &str) -> bool {
-    is_program(
-        process_name,
-        &[
-            "com.docker.", // Docker Desktop
-            "dockerd",
-            "gvproxy",     // Podman on macOS and Windows
-            "limactl",     // colima, Rancher Desktop
-            "orbstack",    // OrbStack Helper
-            "rootlesskit", // Docker without root
-            "vpnkit",      // older versions of Docker Desktop
-        ],
-    )
+    // Lima can forward all ports of a virtual machine with a single SSH connection.
+    let is_ssh_of_lima = process_name.starts_with("ssh: ") && process_name.contains("/ssh.sock");
+    let programs = [
+        "com.docker.", // Docker Desktop
+        "conmon",      // Podman as root
+        "dockerd",
+        "gvproxy",      // Podman on macOS and Windows
+        "host-switch",  // Rancher Desktop on Windows
+        "limactl",      // Lima, which Colima and Rancher Desktop use
+        "orbstack",     // OrbStack Helper
+        "pasta",        // Podman without root
+        "rootlesskit",  // Docker without root
+        "rootlessport", // Podman without root
+        "slirp4netns",  // Podman without root
+        "vpnkit",       // older versions of Docker Desktop
+        "wslrelay",     // WSL
+    ];
+    is_ssh_of_lima || is_program(process_name, &programs)
 }
 
-/// Whether this process forwards ports, but not those of all containers.
-pub(crate) fn is_port_forwarder(process_name: &str) -> bool {
-    is_program(process_name, &["docker-proxy", "rootlessport", "wslrelay"])
+/// Whether this process forwards a port of a single Docker container.
+pub(crate) fn is_docker_proxy(process_name: &str) -> bool {
+    is_program(process_name, &["docker-proxy"])
 }
 
 /// Whether the file name of the program starts with one of the names.
@@ -217,28 +270,98 @@ mod tests {
             "com.docker.backend",
             "com.docker.backend.exe",
             "OrbStack Helper",
+            "rootlessport",
+            "/usr/bin/pasta --config-net -t 8080-8080:80-80",
+            "/usr/bin/conmon --api-version 1 -c 8b1a",
+            "wslrelay.exe",
+            // The last word is only there on Linux.
+            "ssh: /home/me/.colima/_lima/colima/ssh.sock [mux]",
+            "ssh: /Users/me/.lima/default/ssh.sock",
         ] {
             assert!(is_container_runtime(name), "{name}");
-            assert!(!is_port_forwarder(name), "{name}");
+            assert!(!is_docker_proxy(name), "{name}");
         }
-        for name in [
-            "/usr/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 8080",
-            "rootlessport",
-            "wslrelay.exe",
-        ] {
-            assert!(is_port_forwarder(name), "{name}");
-            assert!(!is_container_runtime(name), "{name}");
-        }
+        let proxy = "/usr/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 8080";
+        assert!(is_docker_proxy(proxy));
+        assert!(!is_container_runtime(proxy));
         for name in [
             "node /home/me/dockerd/server.js",
             "/opt/dockerd/bin/node server.js",
             "docker-registry serve /etc/docker/registry/config.yml",
+            "ssh",
             "ssh -L 8080:localhost:80 com.docker.example.com",
+            "ssh: /home/me/.ssh/me@example.com:22 [mux]",
             "",
         ] {
             assert!(!is_container_runtime(name), "{name}");
-            assert!(!is_port_forwarder(name), "{name}");
+            assert!(!is_docker_proxy(name), "{name}");
         }
+    }
+
+    #[test]
+    fn test_found_containers() {
+        // Writes down what is found on port 80 when these containers are running.
+        // Each one has a name and its ports, as in "web 0.0.0.0:80/tcp :::80/tcp".
+        let find = |containers: &[&str]| {
+            let containers: Vec<ContainerSummary> = containers
+                .iter()
+                .map(|text| {
+                    let mut words = text.split(' ');
+                    let names = words.next().unwrap().split(',');
+                    let ports = words.map(|published| {
+                        let (address, typ) = published.rsplit_once('/').unwrap();
+                        let (ip, port) = address.rsplit_once(':').unwrap();
+                        PortSummary {
+                            ip: Some(ip.to_string()),
+                            private_port: 8080,
+                            public_port: Some(port.parse().unwrap()),
+                            typ: Some(typ.parse().unwrap()),
+                        }
+                    });
+                    ContainerSummary {
+                        ports: Some(ports.collect()),
+                        names: Some(names.map(|name| format!("/{name}")).collect()),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let found = FoundContainers::new(&containers, 80);
+            let names: Vec<String> = found.containers.into_iter().map(|c| c.name).collect();
+            let protocols = if found.leaves_tcp { "no TCP" } else { "TCP" };
+            (names.join(","), found.sharing.join(","), protocols)
+        };
+
+        let web = "web 0.0.0.0:80/tcp :::80/tcp";
+        assert_eq!(find(&[web]), ("web".into(), "".into(), "TCP"));
+        let others = "other 0.0.0.0:81/tcp";
+        assert_eq!(find(&[others, web]), ("web".into(), "".into(), "TCP"));
+        let (found, sharing, _) = find(&[others]);
+        assert_eq!((found.as_str(), sharing.as_str()), ("", ""));
+        let linked = "shop/web,web 0.0.0.0:80/tcp";
+        assert_eq!(find(&[linked]), ("web".into(), "".into(), "TCP"));
+
+        // It isn't in use for TCP if everything on it is UDP.
+        let dns = "dns 0.0.0.0:80/udp :::80/udp 0.0.0.0:53/tcp";
+        assert_eq!(find(&[dns]), ("dns".into(), "".into(), "no TCP"));
+        assert_eq!(find(&[dns, web]), ("dns,web".into(), "".into(), "TCP"));
+        let both = "dns 0.0.0.0:80/udp 0.0.0.0:80/tcp";
+        assert_eq!(find(&[both]), ("dns".into(), "".into(), "TCP"));
+
+        // The same port of different addresses isn't shared.
+        let first = "first 127.0.0.1:80/tcp";
+        let second = "second 192.168.1.2:80/tcp";
+        let expected = ("first,second".into(), "".into(), "TCP");
+        assert_eq!(find(&[first, second]), expected);
+
+        // All containers of a pod publish the ports of the pod.
+        let pod = [
+            "4c0e-infra 0.0.0.0:80/tcp 0.0.0.0:81/tcp",
+            "app 0.0.0.0:80/tcp 0.0.0.0:81/tcp",
+            "db 0.0.0.0:80/tcp 0.0.0.0:81/tcp",
+        ];
+        assert_eq!(find(&pod), ("".into(), "4c0e-infra,app,db".into(), "TCP"));
+        let expected = ("second".into(), "4c0e-infra,app,db".into(), "TCP");
+        assert_eq!(find(&[&pod[..], &[second]].concat()), expected);
     }
 
     #[test]

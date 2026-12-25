@@ -145,6 +145,12 @@ const LISTENER: &str = r#"
                 signal(15, on_signal as *const () as usize);
             },
             "reloads on SIGHUP" => unsafe { signal(1, on_signal as *const () as usize); },
+            // It has the same name as the control socket of an SSH connection in Lima.
+            "has an ssh.sock" => {
+                let path = std::env::current_exe().unwrap();
+                let path = path.with_file_name("ssh.sock.1234567890123456");
+                std::mem::forget(std::os::unix::net::UnixListener::bind(path).unwrap());
+            }
             // PR_SET_DUMPABLE: only root can see its open files and sockets now.
             #[cfg(target_os = "linux")]
             "hides its sockets" => unsafe { prctl(4, 0); },
@@ -235,7 +241,12 @@ impl Drop for MockProcess {
 /// See `LISTENER` for what `behavior` can be.
 pub fn start_listener(tempdir_path: &Path, ports: &[u16], behavior: &str) -> MockProcess {
     let binary = compile_listener(tempdir_path, ports, behavior);
-    let child = MockProcess(spawn(&mut SystemCommand::new(binary)));
+    start(&mut SystemCommand::new(binary), ports)
+}
+
+/// Starts a program, and waits until it listens on all of the given TCP ports (IPv4).
+pub fn start(command: &mut SystemCommand, ports: &[u16]) -> MockProcess {
+    let child = MockProcess(spawn(command));
     for port in ports {
         assert!(
             wait_for_tcp_port(*port, Duration::from_secs(5)),

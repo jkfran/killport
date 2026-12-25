@@ -1,3 +1,4 @@
+use crate::killable::Protocols;
 use crate::unix::{finish_search, UnixProcess};
 
 use log::debug;
@@ -9,7 +10,7 @@ use std::io::Error;
 
 /// Finds the inodes of the sockets listening on the specified `port`.
 ///
-/// Returns the set of socket inodes for both IPv4 and IPv6, TCP and UDP.
+/// Returns the set of socket inodes for both IPv4 and IPv6.
 ///
 /// Client sockets are left out: their local port is just a number the OS
 /// picked for an outgoing connection, so matching it would kill an unrelated
@@ -18,11 +19,8 @@ use std::io::Error;
 /// # Arguments
 ///
 /// * `port` - A u16 value representing the port number.
-fn find_target_inodes(port: u16) -> HashSet<u64> {
-    let tcp = procfs::net::tcp();
-    let tcp6 = procfs::net::tcp6();
-    let udp = procfs::net::udp();
-    let udp6 = procfs::net::udp6();
+/// * `protocols` - Whether to look for UDP too.
+fn find_target_inodes(port: u16, protocols: Protocols) -> HashSet<u64> {
     let mut target_inodes = HashSet::new();
 
     trait NetEntry {
@@ -80,10 +78,12 @@ fn find_target_inodes(port: u16) -> HashSet<u64> {
         }
     }
 
-    add_matching_inodes(&mut target_inodes, tcp, port);
-    add_matching_inodes(&mut target_inodes, tcp6, port);
-    add_matching_inodes(&mut target_inodes, udp, port);
-    add_matching_inodes(&mut target_inodes, udp6, port);
+    add_matching_inodes(&mut target_inodes, procfs::net::tcp(), port);
+    add_matching_inodes(&mut target_inodes, procfs::net::tcp6(), port);
+    if protocols == Protocols::TcpAndUdp {
+        add_matching_inodes(&mut target_inodes, procfs::net::udp(), port);
+        add_matching_inodes(&mut target_inodes, procfs::net::udp6(), port);
+    }
 
     target_inodes
 }
@@ -120,8 +120,13 @@ pub(crate) fn is_running(pid: Pid) -> bool {
 ///
 /// * `port` - Target port number
 pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, Error> {
+    find_processes(port, Protocols::TcpAndUdp)
+}
+
+/// Does the same, but can be limited to TCP.
+pub(crate) fn find_processes(port: u16, protocols: Protocols) -> Result<Vec<UnixProcess>, Error> {
     let mut target_pids: Vec<UnixProcess> = vec![];
-    let target_inodes = find_target_inodes(port);
+    let target_inodes = find_target_inodes(port, protocols);
 
     if target_inodes.is_empty() {
         return Ok(target_pids);
@@ -163,7 +168,9 @@ pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, Error> {
         }
     }
 
-    finish_search(target_pids, port, &unseen_inodes, find_target_inodes)
+    finish_search(target_pids, port, &unseen_inodes, |port| {
+        find_target_inodes(port, protocols)
+    })
 }
 
 #[cfg(test)]
