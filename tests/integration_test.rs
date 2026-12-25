@@ -404,37 +404,6 @@ fn test_port_of_a_process_that_can_not_be_seen() {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn test_port_that_systemd_listens_on_for_a_user() {
-    // systemd starts the service on the first connection, and there is none here.
-    let port = get_available_port();
-    let unit = format!("killport-test-{}", port);
-    let started = SystemCommand::new("systemd-run")
-        .args(["--user", "--quiet"])
-        .arg(format!("--unit={}", unit))
-        .arg(format!("--socket-property=ListenStream=127.0.0.1:{}", port))
-        .args(["/bin/sleep", "60"])
-        .output();
-    if !started.is_ok_and(|output| output.status.success()) {
-        eprintln!("skipping: systemd doesn't run services for this user");
-        return;
-    }
-
-    // This must stay a dry run. If killport got it wrong, it would end everything that
-    // the user runs, including the desktop.
-    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
-    let command = cmd.args([&port.to_string(), "--dry-run"]).assert();
-    let _ = SystemCommand::new("systemctl")
-        .args(["--user", "stop", &format!("{}.socket", unit)])
-        .output();
-    command.code(1).stdout("").stderr(format!(
-        "Port {}: In use by systemd, which starts a service when it's needed. \
-         Stop its socket unit instead, which 'systemctl --user list-sockets' shows\n",
-        port
-    ));
-}
-
 #[cfg(windows)]
 #[test]
 fn test_port_of_windows_itself() {

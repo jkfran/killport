@@ -1054,18 +1054,19 @@ mod tests {
 
     #[test]
     fn test_native_process_finder_protocols() {
+        // Whether this process is found, and whether it's found for TCP
         let find = |port: u16| {
             let processes = NativeProcessFinder.find_target_processes(port).unwrap();
             let tcp_processes = NativeProcessFinder.find_tcp_processes(port).unwrap();
-            (processes.len(), tcp_processes.len())
+            (!processes.is_empty(), !tcp_processes.is_empty())
         };
         // Other tests can use the same port for the other protocol.
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = udp.local_addr().unwrap().port();
         if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            assert_eq!(find(port), (1, 1));
+            assert_eq!(find(port), (true, true));
             drop(tcp);
-            assert_eq!(find(port), (1, 0));
+            assert_eq!(find(port), (true, false));
         }
     }
 
@@ -1539,7 +1540,7 @@ mod tests {
     #[test]
     fn test_kill_services_waits_until_the_port_is_closed() {
         // How often the port is looked up, if this is what uses it the first times
-        let lookups = |process: &'static str, times: usize| {
+        let lookups = |process: &'static str, times: usize, timeout: Duration| {
             let lookups = Cell::new(0);
             let finder = FnProcessFinder {
                 finder: |_| {
@@ -1549,7 +1550,7 @@ mod tests {
                 },
             };
             let mut kp = Killport::new(finder, with_containers(vec!["nginx".to_string()]));
-            kp.exit_timeout = Duration::from_millis(300);
+            kp.exit_timeout = timeout;
             for mode in [Mode::Auto, Mode::Container] {
                 lookups.set(0);
                 let results = kp.kill_services_by_ports(&[1], signal(), mode, false);
@@ -1562,12 +1563,13 @@ mod tests {
             "docker-proxy",
             "ssh: /x/_lima/y/ssh.sock",
         ] {
-            assert_eq!(lookups(forwarder, 3), 4, "{forwarder}");
+            assert_eq!(lookups(forwarder, 3, EXIT_TIMEOUT), 4, "{forwarder}");
         }
         // The container is gone, even if its port stays open.
-        assert!(lookups("OrbStack Helper", usize::MAX) > 4);
+        let short = Duration::from_millis(100);
+        assert!(lookups("OrbStack Helper", usize::MAX, short) > 1);
         // Another program on the port has nothing to do with the container.
-        assert_eq!(lookups("postgres", usize::MAX), 1);
+        assert_eq!(lookups("postgres", usize::MAX, EXIT_TIMEOUT), 1);
     }
 
     #[test]

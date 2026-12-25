@@ -85,3 +85,47 @@ fn test_port_that_systemd_listens_on() {
         )
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs sudo without a password"]
+fn test_port_that_systemd_listens_on_for_a_user() {
+    let port = get_available_port();
+    let unit = format!("killport-test-{}", port);
+    let started = SystemCommand::new("systemd-run")
+        .args(["--user", "--quiet"])
+        .arg(format!("--unit={}", unit))
+        .arg(format!("--socket-property=ListenStream=127.0.0.1:{}", port))
+        .args(["/bin/sleep", "60"])
+        .output();
+    if !started.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipping: systemd doesn't run services for this user");
+        return;
+    }
+
+    // These must stay dry runs. If killport got it wrong, it would end everything that
+    // the user runs, including the desktop.
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let as_user = cmd.args([&port.to_string(), "--dry-run"]).assert();
+    let as_root = sudo(&[
+        env!("CARGO_BIN_EXE_killport"),
+        &port.to_string(),
+        "--dry-run",
+    ]);
+    let _ = SystemCommand::new("systemctl")
+        .args(["--user", "stop", &format!("{}.socket", unit)])
+        .output();
+
+    // Since version 254, systemd has a privilege that hides it from its own user, so
+    // the message can also be to try again with sudo.
+    as_user.code(1).stdout("");
+    assert_eq!(as_root.status.code(), Some(1), "Got: {:?}", as_root);
+    assert_eq!(
+        String::from_utf8_lossy(&as_root.stderr),
+        format!(
+            "Port {}: In use by systemd, which starts a service when it's needed. \
+             Stop its socket unit instead, which 'systemctl --user list-sockets' shows\n",
+            port
+        )
+    );
+}
