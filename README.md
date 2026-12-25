@@ -44,7 +44,7 @@ Add `$HOME/.local/bin` to your `PATH` if it's not already there.
 
 ### Binary releases
 
-Download pre-built binaries from the [releases page](https://github.com/jkfran/killport/releases). Each release includes shell completions and a man page.
+Download pre-built binaries from the [releases page](https://github.com/jkfran/killport/releases). Each release includes shell completions and a man page. The Linux binaries are static: they don't use the system's C library, so they run on old distributions and on Alpine too (except on s390x, which needs glibc 2.34 or newer).
 
 ## Usage
 

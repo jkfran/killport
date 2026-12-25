@@ -1,6 +1,6 @@
 [package]
 name = "killport"
-version = "2.0.3"
+version = "2.0.4"
 authors = ["Francisco Jimenez Cabrera <jkfran@gmail.com>"]
 edition = "2021"
 # Makes `cargo update` skip versions that need a newer Rust than rust-version.

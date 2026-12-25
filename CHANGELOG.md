@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-25
+
+### Fixed
+- The Linux downloads start on older systems again, and now on Alpine too. Since v2.0.1 they needed glibc 2.34, so they didn't start on Debian 11, Ubuntu 20.04 or anything older. They are now static binaries that don't use the system's C library, except on s390x, which still needs glibc 2.34 or newer
+- `install.sh` no longer fails while a new version is being released. Releases became public before all their files were uploaded
+
+### Changed
+- The Windows download is built with Microsoft's toolchain (MSVC) instead of MinGW. Its name stays the same
+
 ## [2.0.3] - 2026-12-23
 
 ### Fixed

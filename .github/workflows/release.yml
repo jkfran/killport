@@ -1,7 +1,11 @@
 name: Release
 
-permissions:
-  contents: write
+# Publishes the version in Cargo.toml once CI has passed on main, unless that
+# version is already out. Nothing is built here: this ships the packages that CI
+# built and tested for the same commit.
+#
+# The GitHub release comes last, and appears with all its files at once. So a
+# version that has one is complete, and a run that failed can simply be re-run.
 
 on:
   workflow_run:
@@ -10,139 +14,100 @@ on:
       - completed
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
 jobs:
-  check_release:
+  check:
+    name: Check for a new version
+    # CI also runs for pull requests. Only a push to main may release.
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    if: github.event.workflow_run.conclusion == 'success'
     outputs:
-      releaseExists: ${{ steps.check_release.outputs.releaseExists }}
-      version: ${{ steps.check_release.outputs.version }}
+      version: ${{ steps.check.outputs.version }}
+      released: ${{ steps.check.outputs.released }}
     steps:
       - uses: actions/checkout@v7
         with:
-          # Build exactly the commit CI validated, not whatever main moved to.
+          # Exactly the commit CI validated, not whatever main moved to.
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Check if release exists
-        id: check_release
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const fs = require("fs");
-            const content = fs.readFileSync("Cargo.toml", "utf8");
-            const match = content.match(/^version = "(.*?)"/m);
-            const version = match ? match[1] : "";
-            const tag = `v${version}`;
-
-            console.log("Extracted version:", tag);
-            core.setOutput("version", version);
-
-            let releaseExists = false;
-            try {
-              await github.rest.repos.getReleaseByTag({ owner, repo, tag });
-              releaseExists = true;
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-
-            console.log("Release exists:", releaseExists);
-            core.setOutput("releaseExists", releaseExists);
-
-  extract_changelog:
-    needs: check_release
-    if: needs.check_release.outputs.releaseExists == 'false'
-    runs-on: ubuntu-latest
-    outputs:
-      changelog: ${{ steps.changelog.outputs.changelog }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # Build exactly the commit CI validated, not whatever main moved to.
-          ref: ${{ github.event.workflow_run.head_sha }}
-
-      - name: Extract changelog for version
-        id: changelog
+      - name: Check whether the version in Cargo.toml is released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${{ needs.check_release.outputs.version }}"
-          # Extract content between [X.Y.Z] header and next ## header
-          CHANGELOG=$(awk "/^## \\[${VERSION}\\]/{found=1; next} /^## \\[/{if(found) exit} found{print}" CHANGELOG.md)
-          # If no versioned section found, try [Unreleased]
-          if [ -z "$CHANGELOG" ]; then
-            CHANGELOG=$(awk '/^## \[Unreleased\]/{found=1; next} /^## \[/{if(found) exit} found{print}' CHANGELOG.md)
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          # Finds published releases only, not drafts.
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent; then
+            released=true
+          else
+            released=false
           fi
-          echo "changelog<<CHANGELOG_EOF" >> "$GITHUB_OUTPUT"
-          echo "$CHANGELOG" >> "$GITHUB_OUTPUT"
-          echo "CHANGELOG_EOF" >> "$GITHUB_OUTPUT"
+          echo "v$version released: $released"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "released=$released" >> "$GITHUB_OUTPUT"
 
   release:
-    needs: [check_release, extract_changelog]
-    if: needs.check_release.outputs.releaseExists == 'false'
-    strategy:
-      matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - i686-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - armv7-unknown-linux-gnueabihf
-          - arm-unknown-linux-gnueabihf
-          - powerpc64le-unknown-linux-gnu
-          - s390x-unknown-linux-gnu
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
-          - x86_64-pc-windows-gnu
-    runs-on: ${{ (matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-apple-darwin') && 'macos-latest' || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # Build exactly the commit CI validated, not whatever main moved to.
-          ref: ${{ github.event.workflow_run.head_sha }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-        if: runner.os == 'Linux'
-
-      - name: Install mingw-w64
-        run: sudo apt install -y mingw-w64
-        if: matrix.target == 'x86_64-pc-windows-gnu'
-
-      - name: Build (cross)
-        run: cross build --release --target ${{ matrix.target }}
-        if: runner.os == 'Linux'
-
-      - name: Build (native)
-        run: cargo build --release --target ${{ matrix.target }}
-        if: runner.os != 'Linux'
-
-      - name: Package
-        run: scripts/package.sh ${{ matrix.target }}
-
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ needs.check_release.outputs.version }}
-          name: Release v${{ needs.check_release.outputs.version }}
-          target_commitish: ${{ github.event.workflow_run.head_sha }}
-          body: ${{ needs.extract_changelog.outputs.changelog }}
-          files: 'killport-*.tar.gz'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish:
-    needs: [check_release, release]
+    name: Release v${{ needs.check.outputs.version }}
+    needs: check
+    if: needs.check.outputs.released == 'false'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read # download the packages from the CI run
+      contents: write # create the release and its tag
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      CI_RUN: ${{ github.event.workflow_run.id }}
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          # Build exactly the commit CI validated, not whatever main moved to.
           ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo publish --token ${{ secrets.CRATES_IO }}
+          persist-credentials: false
+
+      # Files go to $RUNNER_TEMP: `cargo publish` refuses to run with any extra
+      # files in the checkout.
+      - name: Download the packages CI built and tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$CI_RUN" --pattern 'killport-*' --dir "$RUNNER_TEMP/packages"
+          ls -l "$RUNNER_TEMP"/packages/*/*.tar.gz
+
+      - name: Extract the changelog entry
+        run: |
+          entry() {
+            awk -v heading="## [$1]" '
+              index($0, "## [") == 1 { if (found) exit; found = (index($0, heading) == 1); next }
+              found
+            ' CHANGELOG.md
+          }
+          notes="$RUNNER_TEMP/notes.md"
+          entry "$VERSION" > "$notes"
+          [ -s "$notes" ] || entry Unreleased > "$notes"
+          cat "$notes"
+
+      # Without --no-verify this would compile every dependency, and their build
+      # scripts could read the token. CI's Crate job has already done that part.
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO }}
+        run: |
+          index=$(curl -fsS https://index.crates.io/ki/ll/killport)
+          if [[ "$index" == *"\"vers\":\"$VERSION\""* ]]; then
+            echo "killport $VERSION is already on crates.io"
+          else
+            cargo publish --locked --no-verify
+          fi
+
+      # Uploads the files to a draft, and makes it public when they're all there.
+      - name: Publish on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "$RUNNER_TEMP"/packages/*/*.tar.gz \
+            --target "$COMMIT" --title "Release v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
