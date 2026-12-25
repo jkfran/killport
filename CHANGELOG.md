@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.4] - 2026-12-23
+## [2.0.4] - 2026-12-25
 
 ### Fixed
 - The Linux downloads start on older systems again, and now on Alpine too. Since v2.0.1 they needed glibc 2.34, so they didn't start on Debian 11, Ubuntu 20.04 or anything older. They are now static binaries that don't use the system's C library, except on s390x, which still needs glibc 2.34 or newer
