@@ -304,13 +304,13 @@ jobs:
   # Keep the toolchain here in sync with rust-version in Cargo.toml.
   # ──────────────────────────────────────────────
   msrv:
-    name: MSRV (1.86)
+    name: MSRV (1.88)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.86"
+          toolchain: "1.88"
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
