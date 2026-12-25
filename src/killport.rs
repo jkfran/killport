@@ -1,5 +1,5 @@
 use crate::container::{is_container_runtime, is_docker_proxy, Container, FoundContainers};
-use crate::killable::{check_other_owner, Killable, KillableType, Protocols};
+use crate::killable::{report_other_owners, FoundProcesses, Killable, KillableType, Protocols};
 #[cfg(target_os = "linux")]
 use crate::linux::find_processes;
 #[cfg(target_os = "macos")]
@@ -26,9 +26,16 @@ pub trait ProcessFinder {
     /// by processes that can't be seen.
     fn find_target_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error>;
 
-    /// Does the same, but leaves out processes that only use `port` for UDP.
-    fn find_tcp_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
-        self.find_target_processes(port)
+    /// Finds the processes on `port`, and who else uses it.
+    fn find_processes_on_port(
+        &self,
+        port: u16,
+        _protocols: Protocols,
+    ) -> Result<FoundProcesses, Error> {
+        Ok(FoundProcesses {
+            processes: self.find_target_processes(port)?,
+            other_owners: vec![],
+        })
     }
 }
 
@@ -57,23 +64,25 @@ pub trait ContainerOps {
 /// Real implementation of ProcessFinder that calls the platform-specific functions.
 pub struct NativeProcessFinder;
 
-impl NativeProcessFinder {
-    fn find(port: u16, protocols: Protocols) -> Result<Vec<Box<dyn Killable>>, Error> {
-        let processes = find_processes(port, protocols)?;
-        Ok(processes
-            .into_iter()
-            .map(|p| Box::new(p) as Box<dyn Killable>)
-            .collect())
-    }
-}
-
 impl ProcessFinder for NativeProcessFinder {
     fn find_target_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
-        Self::find(port, Protocols::TcpAndUdp)
+        self.find_processes_on_port(port, Protocols::TcpAndUdp)?
+            .report(port)
     }
 
-    fn find_tcp_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
-        Self::find(port, Protocols::Tcp)
+    fn find_processes_on_port(
+        &self,
+        port: u16,
+        protocols: Protocols,
+    ) -> Result<FoundProcesses, Error> {
+        let found = find_processes(port, protocols)?;
+        let processes = found.processes.into_iter();
+        Ok(FoundProcesses {
+            processes: processes
+                .map(|p| Box::new(p) as Box<dyn Killable>)
+                .collect(),
+            other_owners: found.other_owners,
+        })
     }
 }
 
@@ -338,7 +347,10 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
             };
         }
 
-        let processes = self.process_finder.find_target_processes(port)?;
+        let processes = self
+            .process_finder
+            .find_processes_on_port(port, Protocols::TcpAndUdp)?
+            .report(port)?;
         if mode == Mode::Process {
             return Ok(processes);
         }
@@ -361,8 +373,12 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
 
         // This can't be the process that forwards the port, because it uses TCP.
         if found.leaves_tcp && mode == Mode::Auto {
-            let processes = self.process_finder.find_tcp_processes(port);
-            match processes.and_then(|found| protect_containers(port, found, is_docker_proxy)) {
+            let processes = self
+                .process_finder
+                .find_processes_on_port(port, Protocols::Tcp)
+                .and_then(|found| found.report(port))
+                .and_then(|found| protect_containers(port, found, is_docker_proxy));
+            match processes {
                 Ok(processes) => targets.extend(processes),
                 Err(e) => warn!("Port {port}: {e}"),
             }
@@ -376,7 +392,7 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
                 sharing.join(", ")
             )
         });
-        check_other_owner(port, targets, owner)
+        report_other_owners(port, targets, owner)
     }
 
     /// Sends `signal` to all targets, and waits for them to exit.
@@ -487,8 +503,9 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         let is_forwarder = |name: &str| is_container_runtime(name) || is_docker_proxy(name);
         target.killable.get_type() == KillableType::Container
             && target.ports.iter().any(|port| {
-                let processes = self.process_finder.find_target_processes(*port);
-                processes.is_ok_and(|found| found.iter().any(|p| is_forwarder(&p.get_name())))
+                self.process_finder
+                    .find_processes_on_port(*port, Protocols::TcpAndUdp)
+                    .is_ok_and(|found| found.processes.iter().any(|p| is_forwarder(&p.get_name())))
             })
     }
 
@@ -500,14 +517,19 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         if target.killable.get_pid().is_none() {
             return true;
         }
-        target.ports.iter().any(
-            |port| match self.process_finder.find_target_processes(*port) {
-                Ok(processes) => processes
-                    .iter()
-                    .any(|process| is_same_target(&**process, &*target.killable)),
-                Err(_) => true,
-            },
-        )
+        target.ports.iter().any(|port| {
+            let found = self
+                .process_finder
+                .find_processes_on_port(*port, Protocols::TcpAndUdp);
+            // The target can't always be seen anymore while it exits.
+            found.map_or(true, |found| {
+                !found.other_owners.is_empty()
+                    || found
+                        .processes
+                        .iter()
+                        .any(|process| is_same_target(&**process, &*target.killable))
+            })
+        })
     }
 }
 
@@ -530,7 +552,7 @@ fn protect_containers(
             process.get_name()
         )
     });
-    check_other_owner(port, others, owner)
+    report_other_owners(port, others, owner)
 }
 
 /// Whether both are the same process or container.
@@ -1012,12 +1034,22 @@ mod tests {
             fn find_target_processes(&self, _: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
                 panic!("This can find the process that forwards the UDP port")
             }
-            fn find_tcp_processes(&self, _: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
-                match self.0 {
-                    "" => Ok(vec![]),
-                    "hidden" => Err(ErrorKind::PermissionDenied.into()),
-                    name => Ok(vec![Box::new(MockKillable::process(name))]),
-                }
+            fn find_processes_on_port(
+                &self,
+                _: u16,
+                protocols: Protocols,
+            ) -> Result<FoundProcesses, Error> {
+                assert_eq!(protocols, Protocols::Tcp);
+                let (name, other_owner) = match self.0 {
+                    "" => (None, None),
+                    "hidden" => (None, Some("someone else".to_string())),
+                    name => (Some(name), None),
+                };
+                let processes = name.into_iter().map(MockKillable::process);
+                Ok(FoundProcesses {
+                    processes: processes.map(|p| Box::new(p) as _).collect(),
+                    other_owners: other_owner.into_iter().collect(),
+                })
             }
         }
         let find = |process, containers, mode| {
@@ -1056,17 +1088,18 @@ mod tests {
     fn test_native_process_finder_protocols() {
         // Whether this process is found, and whether it's found for TCP
         let find = |port: u16| {
-            let processes = NativeProcessFinder.find_target_processes(port).unwrap();
-            let tcp_processes = NativeProcessFinder.find_tcp_processes(port).unwrap();
-            (!processes.is_empty(), !tcp_processes.is_empty())
+            [Protocols::TcpAndUdp, Protocols::Tcp].map(|protocols| {
+                let found = NativeProcessFinder.find_processes_on_port(port, protocols);
+                !found.unwrap().processes.is_empty()
+            })
         };
         // Other tests can use the same port for the other protocol.
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = udp.local_addr().unwrap().port();
         if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            assert_eq!(find(port), (true, true));
+            assert_eq!(find(port), [true, true]);
             drop(tcp);
-            assert_eq!(find(port), (true, false));
+            assert_eq!(find(port), [true, false]);
         }
     }
 
@@ -1570,6 +1603,77 @@ mod tests {
         assert!(lookups("OrbStack Helper", usize::MAX, short) > 1);
         // Another program on the port has nothing to do with the container.
         assert_eq!(lookups("postgres", usize::MAX, EXIT_TIMEOUT), 1);
+    }
+
+    thread_local! {
+        /// The warnings of the test that runs in this thread.
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+    }
+
+    struct RecordWarnings;
+
+    impl log::Log for RecordWarnings {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() == log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                WARNINGS.with_borrow_mut(|warnings| warnings.push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn test_kill_services_reports_other_owners_once() {
+        /// Finds a process the first times, and always finds someone else, too.
+        struct SharedPort(LoggedProcess, Cell<usize>);
+        impl ProcessFinder for SharedPort {
+            fn find_target_processes(&self, _: u16) -> Result<Vec<Box<dyn Killable>>, Error> {
+                panic!("This reports the others each time")
+            }
+            fn find_processes_on_port(
+                &self,
+                _: u16,
+                _: Protocols,
+            ) -> Result<FoundProcesses, Error> {
+                let times = self.1.get();
+                self.1.set(times.saturating_sub(1));
+                let process = (times > 0).then(|| Box::new(self.0.clone()) as _);
+                Ok(FoundProcesses {
+                    processes: process.into_iter().collect(),
+                    other_owners: vec!["someone else".to_string()],
+                })
+            }
+        }
+        let _ = log::set_logger(&RecordWarnings);
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let kill = |process, times, containers: &[&str]| {
+            WARNINGS.take();
+            let process = LoggedProcess::new(process, 42).running(usize::MAX);
+            let containers = containers.iter().map(|name| name.to_string()).collect();
+            let finder = SharedPort(process, Cell::new(times));
+            let mut kp = Killport::new(finder, with_containers(containers));
+            kp.exit_timeout = Duration::from_millis(100);
+            let results = kp.kill_services_by_ports(&[1], signal(), Mode::Auto, false);
+            format!("{} {:?}", describe(results), WARNINGS.take())
+        };
+        let once = r#"["Port 1: Also in use by someone else"]"#;
+        assert_eq!(kill("app", 0, &[]), "1: In use by someone else []");
+        assert_eq!(
+            kill("app", usize::MAX, &[]),
+            format!("1: app TimedOut {once}")
+        );
+        // It can't be seen anymore, so maybe it's the one that still uses the port.
+        assert_eq!(kill("app", 1, &[]), format!("1: app TimedOut {once}"));
+        // While killport waits for the port of a container, it looks many times.
+        assert_eq!(
+            kill("OrbStack Helper", usize::MAX, &["web"]),
+            "1: web Killed []"
+        );
     }
 
     #[test]

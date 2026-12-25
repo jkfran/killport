@@ -1,4 +1,4 @@
-use crate::killable::{check_other_owner, Killable, KillableType, PERMISSION_HINT};
+use crate::killable::{FoundProcesses, Killable, KillableType, PERMISSION_HINT};
 #[cfg(target_os = "linux")]
 use crate::linux::is_running;
 #[cfg(target_os = "macos")]
@@ -88,10 +88,8 @@ fn is_service_manager(process: &UnixProcess) -> bool {
         || (is_first && Path::new("/run/systemd/system").exists())
 }
 
-/// Completes the search for the processes that listen on `port`.
-///
-/// It's an error if the port is in use, but only by something that can't be seen or
-/// shouldn't be killed.
+/// Completes the search for the processes that listen on `port`, by finding out who else
+/// uses it.
 ///
 /// # Arguments
 ///
@@ -105,7 +103,7 @@ pub(crate) fn finish_search(
     port: u16,
     unseen_sockets: &HashSet<u64>,
     list_sockets: impl Fn(u16) -> HashSet<u64>,
-) -> Result<Vec<UnixProcess>, Error> {
+) -> FoundProcesses<UnixProcess> {
     let (managers, processes): (Vec<_>, Vec<_>) =
         processes.into_iter().partition(is_service_manager);
     let manager = managers.first().map(|manager| {
@@ -124,7 +122,6 @@ pub(crate) fn finish_search(
              Stop its socket unit instead, which 'systemctl{user} list-sockets' shows"
         )
     });
-    let processes = check_other_owner(port, processes, manager)?;
 
     // They may have been closed during the search, so look again.
     let is_unseen = !unseen_sockets.is_empty() && !unseen_sockets.is_disjoint(&list_sockets(port));
@@ -135,7 +132,10 @@ pub(crate) fn finish_search(
             format!("a process that you don't have permission to access. {PERMISSION_HINT}")
         }
     });
-    check_other_owner(port, processes, unseen)
+    FoundProcesses {
+        processes,
+        other_owners: manager.into_iter().chain(unseen).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -255,7 +255,7 @@ mod tests {
                 .collect();
             let now: HashSet<u64> = now.iter().copied().collect();
             let unseen = unseen.iter().copied().collect();
-            finish_search(processes, 80, &unseen, |_| now.clone())
+            finish_search(processes, 80, &unseen, |_| now.clone()).report(80)
         };
 
         // Nothing is hidden.
@@ -288,7 +288,7 @@ mod tests {
                 .iter()
                 .map(|pid| UnixProcess::new(Pid::from_raw(*pid), "test".to_string()))
                 .collect();
-            finish_search(processes, 22, &HashSet::new(), |_| HashSet::new())
+            finish_search(processes, 22, &HashSet::new(), |_| HashSet::new()).report(22)
         };
         let error = search(&[1]).unwrap_err().to_string();
         assert!(error.contains("which starts a service"), "Got: {error}");
@@ -303,7 +303,7 @@ mod tests {
     fn test_finish_search_service_manager_of_a_user() {
         let search = |name: &str| {
             let processes = vec![UnixProcess::new(Pid::from_raw(1234), name.to_string())];
-            finish_search(processes, 22, &HashSet::new(), |_| HashSet::new())
+            finish_search(processes, 22, &HashSet::new(), |_| HashSet::new()).report(22)
         };
         let error = search("/usr/lib/systemd/systemd --user").unwrap_err();
         assert_eq!(

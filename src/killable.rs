@@ -14,9 +14,24 @@ pub(crate) const PERMISSION_HINT: &str = if cfg!(windows) {
 
 /// Which sockets to look for on a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Protocols {
+pub enum Protocols {
     TcpAndUdp,
     Tcp,
+}
+
+/// What the system knows about a port.
+pub struct FoundProcesses<P = Box<dyn Killable>> {
+    /// The processes that use the port.
+    pub processes: Vec<P>,
+    /// Who else uses it, and what to do about it. killport can't or shouldn't kill them.
+    pub other_owners: Vec<String>,
+}
+
+impl<P> FoundProcesses<P> {
+    /// Returns the processes, and tells the user who else uses `port`.
+    pub(crate) fn report(self, port: u16) -> Result<Vec<P>, Error> {
+        report_other_owners(port, self.processes, self.other_owners)
+    }
 }
 
 /// Reports that `port` is in use by something that killport can't or shouldn't kill.
@@ -27,23 +42,22 @@ pub(crate) enum Protocols {
 ///
 /// * `port` - The port that was searched for.
 /// * `targets` - What was found on the port, and can be killed.
-/// * `owner` - Who else uses the port, if anyone, and what to do about it.
-pub(crate) fn check_other_owner<T>(
+/// * `owners` - Who else uses the port, and what to do about it.
+pub(crate) fn report_other_owners<T>(
     port: u16,
     targets: Vec<T>,
-    owner: Option<String>,
+    owners: impl IntoIterator<Item = String>,
 ) -> Result<Vec<T>, Error> {
-    match owner {
-        Some(owner) if targets.is_empty() => Err(Error::new(
-            ErrorKind::PermissionDenied,
-            format!("In use by {owner}"),
-        )),
-        Some(owner) => {
-            warn!("Port {port}: Also in use by {owner}");
-            Ok(targets)
+    for owner in owners {
+        if targets.is_empty() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!("In use by {owner}"),
+            ));
         }
-        None => Ok(targets),
+        warn!("Port {port}: Also in use by {owner}");
     }
+    Ok(targets)
 }
 
 /// Interface for killable targets such as native processes and containers.

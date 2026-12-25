@@ -1,4 +1,4 @@
-use crate::killable::Protocols;
+use crate::killable::{FoundProcesses, Protocols};
 use crate::unix::{finish_search, UnixProcess};
 
 use log::debug;
@@ -120,16 +120,22 @@ pub(crate) fn is_running(pid: Pid) -> bool {
 ///
 /// * `port` - Target port number
 pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, Error> {
-    find_processes(port, Protocols::TcpAndUdp)
+    find_processes(port, Protocols::TcpAndUdp)?.report(port)
 }
 
-/// Does the same, but can be limited to TCP.
-pub(crate) fn find_processes(port: u16, protocols: Protocols) -> Result<Vec<UnixProcess>, Error> {
+/// Finds the processes on `port`, and who else uses it.
+pub(crate) fn find_processes(
+    port: u16,
+    protocols: Protocols,
+) -> Result<FoundProcesses<UnixProcess>, Error> {
     let mut target_pids: Vec<UnixProcess> = vec![];
     let target_inodes = find_target_inodes(port, protocols);
 
     if target_inodes.is_empty() {
-        return Ok(target_pids);
+        return Ok(FoundProcesses {
+            processes: target_pids,
+            other_owners: vec![],
+        });
     }
 
     let mut unseen_inodes = target_inodes.clone();
@@ -168,9 +174,9 @@ pub(crate) fn find_processes(port: u16, protocols: Protocols) -> Result<Vec<Unix
         }
     }
 
-    finish_search(target_pids, port, &unseen_inodes, |port| {
+    Ok(finish_search(target_pids, port, &unseen_inodes, |port| {
         find_target_inodes(port, protocols)
-    })
+    }))
 }
 
 #[cfg(test)]

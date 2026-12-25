@@ -1,4 +1,4 @@
-use crate::killable::Protocols;
+use crate::killable::{FoundProcesses, Protocols};
 use crate::unix::{finish_search, UnixProcess};
 
 use libproc::libproc::bsd_info::BSDInfo;
@@ -196,14 +196,14 @@ fn process_name(pid: i32, fds: &[ProcFDInfo]) -> Option<String> {
 ///
 /// * `port` - Target port number
 pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, io::Error> {
-    find_processes(port, Protocols::TcpAndUdp)
+    find_processes(port, Protocols::TcpAndUdp)?.report(port)
 }
 
-/// Does the same, but can be limited to TCP.
+/// Finds the processes on `port`, and who else uses it.
 pub(crate) fn find_processes(
     port: u16,
     protocols: Protocols,
-) -> Result<Vec<UnixProcess>, io::Error> {
+) -> Result<FoundProcesses<UnixProcess>, io::Error> {
     let mut target_pids: Vec<UnixProcess> = vec![];
     let mut unseen_sockets = find_listening_sockets(port, protocols);
     let mut seen_pids: HashSet<i32> = HashSet::new();
@@ -254,9 +254,9 @@ pub(crate) fn find_processes(
         }
     }
 
-    finish_search(target_pids, port, &unseen_sockets, |port| {
+    Ok(finish_search(target_pids, port, &unseen_sockets, |port| {
         find_listening_sockets(port, protocols)
-    })
+    }))
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use crate::killable::{check_other_owner, Killable, KillableType, Protocols, PERMISSION_HINT};
+use crate::killable::{FoundProcesses, Killable, KillableType, Protocols, PERMISSION_HINT};
 use log::info;
 use std::{
     alloc::{alloc, dealloc, Layout},
@@ -58,15 +58,18 @@ impl WindowsProcess {
 ///
 /// * `port` - Target port number
 pub fn find_target_processes(port: u16) -> Result<Vec<WindowsProcess>> {
-    find_processes(port, Protocols::TcpAndUdp)
+    find_processes(port, Protocols::TcpAndUdp)?.report(port)
 }
 
-/// Does the same, but can be limited to TCP.
-pub(crate) fn find_processes(port: u16, protocols: Protocols) -> Result<Vec<WindowsProcess>> {
+/// Finds the processes on `port`, and who else uses it.
+pub(crate) fn find_processes(
+    port: u16,
+    protocols: Protocols,
+) -> Result<FoundProcesses<WindowsProcess>> {
     let lookup_table: ProcessLookupTable = ProcessLookupTable::create()?;
     let mut pids: HashSet<u32> = HashSet::new();
 
-    let processes = unsafe {
+    unsafe {
         // Find processes in the TCP IPv4 table
         use_extended_table::<MIB_TCPTABLE_OWNER_MODULE>(port, &mut pids)?;
 
@@ -101,10 +104,11 @@ pub(crate) fn find_processes(port: u16, protocols: Protocols) -> Result<Vec<Wind
              If it's a website, stop it in IIS or the program that runs it"
                 .to_string()
         });
-        check_other_owner(port, processes, system)?
-    };
-
-    Ok(processes)
+        Ok(FoundProcesses {
+            processes,
+            other_owners: system.into_iter().collect(),
+        })
+    }
 }
 
 impl Killable for WindowsProcess {
