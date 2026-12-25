@@ -161,49 +161,55 @@ jobs:
   # The Linux builds are static (musl), so they don't depend on the system's libc.
   # Rust brings the linker and libc for that, but not for s390x, so that one is
   # built with Ubuntu's cross-compiler and needs glibc 2.34 or newer.
+  #
+  # The Windows build uses the msvc target, like the tests. Rust has nobody
+  # maintaining the gnu one, and it breaks if MinGW is older than Rust expects.
   # ──────────────────────────────────────────────
   package:
     name: Package (${{ matrix.name }})
     # Not ubuntu-latest: a newer cross-compiler could raise the glibc s390x needs.
     runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         # People's scripts download these by name, so the names never change,
-        # even though the Linux builds don't use gnu targets anymore.
+        # even though most of these builds don't use gnu targets anymore.
         # `platform` and `image` are the system that a Linux build is tested on.
         include:
           - name: x86_64-linux-gnu
             target: x86_64-unknown-linux-musl
-            linker: rust-lld
+            rustflags: -C linker=rust-lld
             platform: linux/amd64
           - name: i686-linux-gnu
             target: i686-unknown-linux-musl
-            linker: rust-lld
+            rustflags: -C linker=rust-lld
             platform: linux/386
           - name: aarch64-linux-gnu
             target: aarch64-unknown-linux-musl
-            linker: rust-lld
+            rustflags: -C linker=rust-lld
             platform: linux/arm64
             apt: qemu-user-static
           - name: armv7-linux-gnueabihf
             target: armv7-unknown-linux-musleabihf
-            linker: rust-lld
+            rustflags: -C linker=rust-lld
             platform: linux/arm/v7
             apt: qemu-user-static
           - name: arm-linux-gnueabihf
             target: arm-unknown-linux-musleabihf
-            linker: rust-lld
+            rustflags: -C linker=rust-lld
             platform: linux/arm/v5
             apt: qemu-user-static
           - name: powerpc64le-linux-gnu
             target: powerpc64le-unknown-linux-musl
-            linker: rust-lld
+            rustflags: -C linker=rust-lld
             platform: linux/ppc64le
             apt: qemu-user-static
           - name: s390x-linux-gnu
             target: s390x-unknown-linux-gnu
-            linker: s390x-linux-gnu-gcc
+            rustflags: -C linker=s390x-linux-gnu-gcc
             platform: linux/s390x
             image: ubuntu:21.10 # glibc 2.34
             apt: gcc-s390x-linux-gnu qemu-user-static
@@ -214,8 +220,9 @@ jobs:
             target: x86_64-apple-darwin
             runner: macos-latest
           - name: x86_64-pc-windows-gnu
-            target: x86_64-pc-windows-gnu
-            apt: mingw-w64
+            target: x86_64-pc-windows-msvc
+            rustflags: -C target-feature=+crt-static # no Visual C++ runtime needed
+            runner: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -230,7 +237,7 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
         env:
-          RUSTFLAGS: ${{ matrix.linker && format('-C linker={0}', matrix.linker) }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
       - name: Package
         run: scripts/package.sh ${{ matrix.target }} ${{ matrix.name }}
       - name: Test on an old Linux
@@ -239,8 +246,8 @@ jobs:
           docker run --rm --platform ${{ matrix.platform }} --volume "$PWD:/repo:ro" --workdir /repo \
             ${{ matrix.image || 'debian/eol:jessie' }} \
             sh scripts/smoke-test.sh killport-${{ matrix.name }}/killport
-      - name: Test on macOS
-        if: runner.os == 'macOS'
+      - name: Test on ${{ runner.os }}
+        if: runner.os != 'Linux'
         run: scripts/smoke-test.sh killport-${{ matrix.name }}/killport
       - name: Test install.sh with the package
         # The packages that install.sh picks on these runners.
@@ -256,31 +263,13 @@ jobs:
           path: killport-${{ matrix.name }}.tar.gz
           if-no-files-found: error
           # Without this, a re-run keeps the previous file under the same name,
-          # and that one would be tested and released instead of the new one.
+          # and that one would be released instead of the new one.
           overwrite: true
           # A failed release can be re-run for this long.
           retention-days: 30
 
   # ──────────────────────────────────────────────
-  # Job 9: Windows Package — built on Linux above, so it needs Windows to test
-  # ──────────────────────────────────────────────
-  package-windows:
-    name: Package Test (Windows)
-    needs: package
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: killport-x86_64-pc-windows-gnu
-      - name: Unpack and test
-        shell: bash
-        run: |
-          tar -xzf killport-x86_64-pc-windows-gnu.tar.gz
-          scripts/smoke-test.sh killport-x86_64-pc-windows-gnu/killport.exe
-
-  # ──────────────────────────────────────────────
-  # Job 10: Crate — the files that would go to crates.io have to build
+  # Job 9: Crate — the files that would go to crates.io have to build
   # ──────────────────────────────────────────────
   crate:
     name: Crate
@@ -294,7 +283,7 @@ jobs:
       - run: cargo package --locked
 
   # ──────────────────────────────────────────────
-  # Job 11: Documentation
+  # Job 10: Documentation
   # ──────────────────────────────────────────────
   docs:
     name: Documentation
@@ -310,7 +299,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   # ──────────────────────────────────────────────
-  # Job 12: MSRV — the rust-version claimed in Cargo.toml must compile.
+  # Job 11: MSRV — the rust-version claimed in Cargo.toml must compile.
   # Gates dependency updates that would silently raise the floor.
   # Keep the toolchain here in sync with rust-version in Cargo.toml.
   # ──────────────────────────────────────────────
@@ -328,7 +317,7 @@ jobs:
       - run: cargo check --all-targets --locked
 
   # ──────────────────────────────────────────────
-  # Job 13: Aggregate gate — the single required status check.
+  # Job 12: Aggregate gate — the single required status check.
   # Branch ruleset and Dependabot auto-merge key off this job,
   # so it must fail unless every job above succeeded.
   # ──────────────────────────────────────────────
@@ -344,7 +333,6 @@ jobs:
       - coverage
       - audit
       - package
-      - package-windows
       - crate
       - docs
       - msrv
