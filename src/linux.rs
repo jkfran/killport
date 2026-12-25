@@ -1,9 +1,9 @@
-use crate::unix::UnixProcess;
+use crate::unix::{finish_search, UnixProcess};
 
 use log::debug;
 use nix::unistd::Pid;
 use procfs::net::{TcpState, UdpState};
-use procfs::process::FDTarget;
+use procfs::process::{FDTarget, Process};
 use std::collections::HashSet;
 use std::io::Error;
 
@@ -92,16 +92,29 @@ fn find_target_inodes(port: u16) -> HashSet<u64> {
 /// back to the short `comm` name when the command line is empty or
 /// unreadable (kernel threads, exec races). `None` means the process is
 /// effectively gone and should be skipped.
-fn process_name(process: &procfs::process::Process) -> Option<String> {
+fn process_name(process: &Process) -> Option<String> {
     match process.cmdline() {
         Ok(parts) if !parts.is_empty() => Some(parts.join(" ")),
         _ => process.stat().ok().map(|stat| stat.comm),
     }
 }
 
+/// Whether the process is still running.
+///
+/// A process that has exited stays around as a zombie until its parent collects
+/// it, but its files and sockets are closed. If it has other threads that are
+/// still running, they aren't.
+pub(crate) fn is_running(pid: Pid) -> bool {
+    match Process::new(pid.as_raw()).and_then(|process| process.stat()) {
+        Ok(stat) => !matches!(stat.state, 'Z' | 'X') || stat.num_threads > 1,
+        Err(_) => false,
+    }
+}
+
 /// Finds the processes listening on the specified `port`.
 ///
-/// Returns a `Vec` of native processes.
+/// Returns a `Vec` of native processes. It's an error if the port is in use, but
+/// only by processes that can't be seen, such as those of other users.
 ///
 /// # Arguments
 ///
@@ -114,11 +127,13 @@ pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, Error> {
         return Ok(target_pids);
     }
 
+    let mut unseen_inodes = target_inodes.clone();
+
     // Single pass over /proc: match each process's socket fds against the
     // full inode set at once (a port bound on tcp/tcp6/udp/udp6 yields up
     // to four inodes; scanning /proc once per inode is wasteful).
     let processes = procfs::process::all_processes().map_err(Error::other)?;
-    'next_process: for p in processes {
+    for p in processes {
         // Processes can vanish between enumeration and inspection (race condition).
         // Skip any process that disappears mid-scan.
         let process = match p {
@@ -126,31 +141,29 @@ pub fn find_target_processes(port: u16) -> Result<Vec<UnixProcess>, Error> {
             Err(_) => continue,
         };
 
+        // Go through all of its sockets, because several can match (dup'd
+        // sockets, multiple protocols on one port).
+        let mut is_listening = false;
         if let Ok(fds) = process.fd() {
-            for fd in fds {
-                let fd = match fd {
-                    Ok(fd) => fd,
-                    Err(_) => continue,
-                };
-
+            for fd in fds.flatten() {
                 if let FDTarget::Socket(sock_inode) = fd.target {
                     if target_inodes.contains(&sock_inode) {
-                        let name = match process_name(&process) {
-                            Some(name) => name,
-                            None => continue 'next_process,
-                        };
-                        debug!("Found process '{}' with PID {}", name, process.pid());
-                        target_pids.push(UnixProcess::new(Pid::from_raw(process.pid), name));
-                        // One entry per process, even when several fds match
-                        // (dup'd sockets, multiple protocols on one port).
-                        continue 'next_process;
+                        unseen_inodes.remove(&sock_inode);
+                        is_listening = true;
                     }
                 }
             }
         }
+
+        if is_listening {
+            if let Some(name) = process_name(&process) {
+                debug!("Found process '{}' with PID {}", name, process.pid());
+                target_pids.push(UnixProcess::new(Pid::from_raw(process.pid), name));
+            }
+        }
     }
 
-    Ok(target_pids)
+    finish_search(target_pids, port, &unseen_inodes, find_target_inodes)
 }
 
 #[cfg(test)]

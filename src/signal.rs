@@ -11,6 +11,19 @@ pub struct KillportSignal(pub nix::sys::signal::Signal);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KillportSignal(pub String);
 
+impl KillportSignal {
+    /// Whether this signal is meant to end the program that gets it.
+    ///
+    /// Programs are free to use most other signals for something else. Many
+    /// servers reload their configuration when they get a SIGHUP, for example.
+    pub fn ends_program(&self) -> bool {
+        matches!(
+            self.to_string().as_str(),
+            "SIGKILL" | "SIGTERM" | "SIGINT" | "SIGQUIT" | "SIGABRT"
+        )
+    }
+}
+
 impl Display for KillportSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Display::fmt(&self.0, f)
@@ -36,6 +49,18 @@ impl FromStr for KillportSignal {
 
 #[cfg(test)]
 mod tests {
+    use super::KillportSignal;
+
+    #[test]
+    fn test_signal_ends_program() {
+        for name in ["SIGKILL", "SIGTERM", "SIGINT", "SIGQUIT", "SIGABRT"] {
+            assert!(name.parse::<KillportSignal>().unwrap().ends_program());
+        }
+        for name in ["SIGHUP", "SIGUSR1", "SIGCONT", "SIGSTOP", "SIGWINCH"] {
+            assert!(!name.parse::<KillportSignal>().unwrap().ends_program());
+        }
+    }
+
     #[cfg(unix)]
     mod unix_tests {
         use super::super::*;

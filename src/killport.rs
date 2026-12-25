@@ -1,4 +1,4 @@
-use crate::container::Container;
+use crate::container::{is_container_runtime, is_port_forwarder, Container};
 use crate::killable::{Killable, KillableType};
 #[cfg(target_os = "linux")]
 use crate::linux::find_target_processes;
@@ -7,19 +7,39 @@ use crate::macos::find_target_processes;
 #[cfg(target_os = "windows")]
 use crate::windows::find_target_processes;
 use crate::{cli::Mode, signal::KillportSignal};
+use log::{debug, warn};
 use std::io::{Error, ErrorKind};
+use std::thread;
+use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
+
+/// How long a target gets to exit. Servers often finish open requests first.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The same for signals that aren't meant to end a program. It's shorter, because
+/// most programs just keep running then.
+const OTHER_SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Trait for finding native processes on a port (enables mocking in tests).
 pub trait ProcessFinder {
+    /// Finds the processes on `port`. It's an error if the port is in use, but only
+    /// by processes that can't be seen.
     fn find_target_processes(&self, port: u16) -> Result<Vec<Box<dyn Killable>>, Error>;
 }
 
 /// Trait for container runtime operations (enables mocking in tests).
 pub trait ContainerOps {
+    /// Whether there is a container runtime. It's an error if there is one, but it
+    /// can't be used.
     fn is_available(&self) -> Result<bool, Error>;
     fn find_target_containers(&self, port: u16) -> Result<Vec<Container>, Error>;
+    /// Sends `signal` to the container. Returns `false` if it was already gone.
     fn kill_container(&self, name: &str, signal: KillportSignal) -> Result<bool, Error>;
+    /// Whether the container is still running. It can take a while to stop after
+    /// `kill_container`, or ignore the signal.
+    fn is_container_running(&self, _name: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// Real implementation of ProcessFinder that calls the platform-specific functions.
@@ -58,15 +78,74 @@ impl ContainerOps for RealContainerOps {
     }
 
     fn kill_container(&self, name: &str, signal: KillportSignal) -> Result<bool, Error> {
-        Container::kill(&self.rt, name, signal)?;
-        Ok(true)
+        match Container::kill(&self.rt, name, signal) {
+            Ok(()) => Ok(true),
+            // It's an error for Docker if the container has stopped by itself.
+            Err(e) => match self.is_container_running(name) {
+                Ok(false) => Ok(e.kind() == ErrorKind::TimedOut),
+                _ => Err(e),
+            },
+        }
     }
+
+    fn is_container_running(&self, name: &str) -> Result<bool, Error> {
+        Container::is_running(&self.rt, name)
+    }
+}
+
+/// What happened to a process or container that was found on a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// It's gone.
+    Killed,
+    /// It has closed the port, but it's still running.
+    StoppedListening,
+    /// It's still running, but it got the signal, which isn't one that is meant to
+    /// end a program.
+    Signaled,
+    /// Nothing, because this is a dry run.
+    WouldKill,
+}
+
+/// A process or container that was found on a port.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Target {
+    pub target_type: KillableType,
+    pub name: String,
+    pub outcome: Result<Outcome, Error>,
+}
+
+/// The result for one port.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PortResult {
+    pub port: u16,
+    /// Everything that was found on the port. It's empty if the port isn't in use.
+    pub targets: Result<Vec<Target>, Error>,
+}
+
+/// A process or container, and all of the requested ports that it uses.
+struct FoundTarget {
+    killable: Box<dyn Killable>,
+    ports: Vec<u16>,
+}
+
+/// What is known about containers while the ports are looked up.
+enum Containers {
+    /// There is no container runtime, or it doesn't matter.
+    None,
+    Available,
+    /// There is a container runtime, but it can't be asked, so any port could be
+    /// the port of a container.
+    Unknown(Error),
 }
 
 /// Killport implementation with injectable dependencies for testability.
 pub struct Killport<P: ProcessFinder, D: ContainerOps> {
     process_finder: P,
     container_ops: D,
+    exit_timeout: Duration,
 }
 
 impl Killport<NativeProcessFinder, RealContainerOps> {
@@ -81,6 +160,7 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         Self {
             process_finder,
             container_ops,
+            exit_timeout: EXIT_TIMEOUT,
         }
     }
 
@@ -88,6 +168,123 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
         &self,
         port: u16,
         mode: Mode,
+    ) -> Result<Vec<Box<dyn Killable>>, Error> {
+        self.find_on_port(port, mode, &mut self.check_containers(mode))
+    }
+
+    /// Kills whatever uses `port`, and waits until it's gone.
+    ///
+    /// Returns everything that got the signal. It's an error if anything on the
+    /// port couldn't be killed. See [`Self::kill_services_by_ports`] for details.
+    pub fn kill_service_by_port(
+        &self,
+        port: u16,
+        signal: KillportSignal,
+        mode: Mode,
+        dry_run: bool,
+    ) -> Result<Vec<(KillableType, String)>, Error> {
+        let mut killed = Vec::new();
+        for result in self.kill_services_by_ports(&[port], signal, mode, dry_run) {
+            for target in result.targets? {
+                target.outcome?;
+                killed.push((target.target_type, target.name));
+            }
+        }
+        Ok(killed)
+    }
+
+    /// Kills whatever uses `ports`, and waits until it's gone.
+    ///
+    /// All ports are looked up before anything is killed, because a program that
+    /// uses several of them can't be found on the others once it's gone.
+    ///
+    /// Returns one result for each port.
+    pub fn kill_services_by_ports(
+        &self,
+        ports: &[u16],
+        signal: KillportSignal,
+        mode: Mode,
+        dry_run: bool,
+    ) -> Vec<PortResult> {
+        let mut containers = self.check_containers(mode);
+        let mut targets: Vec<FoundTarget> = Vec::new();
+        let mut lookups: Vec<(u16, Result<(), Error>)> = Vec::new();
+
+        for &port in ports {
+            if lookups.iter().any(|(known_port, _)| *known_port == port) {
+                continue;
+            }
+            let found = self.find_on_port(port, mode, &mut containers);
+            let lookup = found.map(|killables| {
+                for killable in killables {
+                    match targets
+                        .iter_mut()
+                        .find(|target| is_same_target(&*target.killable, &*killable))
+                    {
+                        Some(target) => target.ports.push(port),
+                        None => targets.push(FoundTarget {
+                            killable,
+                            ports: vec![port],
+                        }),
+                    }
+                }
+            });
+            lookups.push((port, lookup));
+        }
+
+        let outcomes = if dry_run {
+            targets
+                .iter()
+                .map(|_| Ok(Some(Outcome::WouldKill)))
+                .collect()
+        } else {
+            self.kill_and_wait(&targets, &signal)
+        };
+
+        let targets_on = |port: u16| {
+            targets
+                .iter()
+                .zip(&outcomes)
+                .filter(|(target, _)| target.ports.contains(&port))
+                .filter_map(|(target, outcome)| {
+                    Some(Target {
+                        target_type: target.killable.get_type(),
+                        name: target.killable.get_name(),
+                        outcome: match outcome {
+                            Ok(outcome) => Ok((*outcome)?),
+                            Err(e) => Err(copy_error(e)),
+                        },
+                    })
+                })
+                .collect()
+        };
+        lookups
+            .into_iter()
+            .map(|(port, lookup)| PortResult {
+                port,
+                targets: lookup.map(|()| targets_on(port)),
+            })
+            .collect()
+    }
+
+    /// Finds out whether there is a container runtime. This can take a few seconds
+    /// if it doesn't respond, so it's only done once.
+    fn check_containers(&self, mode: Mode) -> Containers {
+        if mode == Mode::Process {
+            return Containers::None;
+        }
+        match self.container_ops.is_available() {
+            Ok(true) => Containers::Available,
+            Ok(false) => Containers::None,
+            Err(e) => containers_unknown(e, mode),
+        }
+    }
+
+    fn find_on_port(
+        &self,
+        port: u16,
+        mode: Mode,
+        containers: &mut Containers,
     ) -> Result<Vec<Box<dyn Killable>>, Error> {
         // Sockets that were never bound report local port 0, so looking it up
         // would return unrelated processes. The CLI rejects it too; this guards
@@ -99,64 +296,192 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
             ));
         }
 
-        let mut target_killables: Vec<Box<dyn Killable>> = vec![];
-        let containers_available = mode != Mode::Process && self.container_ops.is_available()?;
-
         // Find containers first — if any are found, native processes on the same port
         // are port forwarders (docker-proxy, OrbStack Helper, etc.) and must be skipped.
-        let has_containers = if containers_available && mode != Mode::Process {
-            let target_containers = self.container_ops.find_target_containers(port)?;
-            let found = !target_containers.is_empty();
-            for container in target_containers {
-                target_killables.push(Box::new(container));
-            }
-            found
-        } else {
-            false
-        };
-
-        if mode != Mode::Container {
-            // Skip native processes when containers own the port — those processes
-            // are port forwarders (docker-proxy, OrbStack Helper, Podman, etc.)
-            if !has_containers {
-                let target_processes = self.process_finder.find_target_processes(port)?;
-                for process in target_processes {
-                    target_killables.push(process);
+        if let Containers::Available = containers {
+            match self.container_ops.find_target_containers(port) {
+                Ok(found) if !found.is_empty() => {
+                    return Ok(found
+                        .into_iter()
+                        .map(|container| Box::new(container) as Box<dyn Killable>)
+                        .collect());
                 }
+                Ok(_) => {}
+                Err(e) => *containers = containers_unknown(e, mode),
             }
         }
+        if mode == Mode::Container {
+            return match containers {
+                Containers::Unknown(e) => Err(copy_error(e)),
+                _ => Ok(vec![]),
+            };
+        }
 
-        Ok(target_killables)
+        let processes = self.process_finder.find_target_processes(port)?;
+        if mode == Mode::Process {
+            return Ok(processes);
+        }
+
+        // Containers must not go down by accident. The one that uses this port can
+        // be missing, because it belongs to another container runtime, for example.
+        let is_unknown = matches!(containers, Containers::Unknown(_));
+        let (protected, others): (Vec<_>, Vec<_>) = processes.into_iter().partition(|process| {
+            let name = process.get_name();
+            is_container_runtime(&name) || (is_unknown && is_port_forwarder(&name))
+        });
+        if let Some(process) = protected.first() {
+            let owner = format!(
+                "'{}', which containers depend on. Use --mode process to kill it anyway",
+                process.get_name()
+            );
+            if others.is_empty() {
+                return Err(Error::other(format!("In use by {owner}")));
+            }
+            warn!("Port {port}: Also in use by {owner}");
+        }
+        Ok(others)
     }
 
-    pub fn kill_service_by_port(
+    /// Sends `signal` to all targets, and waits for them to exit.
+    ///
+    /// The outcome is `None` for a target that was already gone.
+    fn kill_and_wait(
         &self,
-        port: u16,
-        signal: KillportSignal,
-        mode: Mode,
-        dry_run: bool,
-    ) -> Result<Vec<(KillableType, String)>, Error> {
-        let mut results = Vec::new();
-        let target_killables = self.find_target_killables(port, mode)?;
-
-        for killable in target_killables {
-            let killed = if dry_run {
-                true
-            } else if killable.get_type() == KillableType::Container {
+        targets: &[FoundTarget],
+        signal: &KillportSignal,
+    ) -> Vec<Result<Option<Outcome>, Error>> {
+        // Send all signals before waiting for anything, because targets can belong
+        // together, like a server and its workers.
+        let signaled: Vec<Result<bool, Error>> = targets
+            .iter()
+            .map(|FoundTarget { killable, .. }| match killable.get_type() {
                 // Containers are killed through ContainerOps so the shared
                 // tokio runtime is reused instead of building one per kill.
-                self.container_ops
-                    .kill_container(&killable.get_name(), signal.clone())?
-            } else {
-                killable.kill(signal.clone())?
-            };
-            if killed {
-                results.push((killable.get_type(), killable.get_name()));
+                KillableType::Container => self
+                    .container_ops
+                    .kill_container(&killable.get_name(), signal.clone()),
+                KillableType::Process => killable.kill(signal.clone()),
+            })
+            .collect();
+
+        let started = Instant::now();
+        targets
+            .iter()
+            .zip(signaled)
+            .map(|(target, signaled)| match signaled? {
+                true => self.wait_for_exit(target, signal, started).map(Some),
+                false => Ok(None),
+            })
+            .collect()
+    }
+
+    /// Waits until the target is gone, or until its time is up.
+    fn wait_for_exit(
+        &self,
+        target: &FoundTarget,
+        signal: &KillportSignal,
+        started: Instant,
+    ) -> Result<Outcome, Error> {
+        let limit = if signal.ends_program() {
+            self.exit_timeout
+        } else {
+            self.exit_timeout.min(OTHER_SIGNAL_TIMEOUT)
+        };
+
+        let mut pause = Duration::from_millis(5);
+        while self.is_running(&*target.killable)? {
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return self.still_running(target, signal, limit);
             }
+            thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(100));
+        }
+        Ok(Outcome::Killed)
+    }
+
+    /// Decides what it means that the target is still running.
+    fn still_running(
+        &self,
+        target: &FoundTarget,
+        signal: &KillportSignal,
+        waited: Duration,
+    ) -> Result<Outcome, Error> {
+        if !signal.ends_program() {
+            return Ok(Outcome::Signaled);
+        }
+        // Servers can take long to finish open requests, but close their port first.
+        if !self.uses_its_ports(target) {
+            return Ok(Outcome::StoppedListening);
         }
 
-        Ok(results)
+        let mut message = format!(
+            "Sent {} to {} '{}', but it's still running {} seconds later",
+            signal,
+            target.killable.get_type(),
+            target.killable.get_name(),
+            waited.as_secs()
+        );
+        if signal.to_string() != "SIGKILL" {
+            message.push_str(". Run killport without --signal to force it to stop");
+        }
+        Err(Error::new(ErrorKind::TimedOut, message))
     }
+
+    fn is_running(&self, killable: &dyn Killable) -> Result<bool, Error> {
+        match killable.get_type() {
+            KillableType::Container => self
+                .container_ops
+                .is_container_running(&killable.get_name()),
+            KillableType::Process => killable.is_running(),
+        }
+    }
+
+    /// Whether the target still uses any of the ports it was found on, as far as
+    /// killport can tell.
+    fn uses_its_ports(&self, target: &FoundTarget) -> bool {
+        // The ports of a container stay in use for as long as it runs, and other
+        // targets can only be recognized by their process ID.
+        if target.killable.get_pid().is_none() {
+            return true;
+        }
+        target.ports.iter().any(
+            |port| match self.process_finder.find_target_processes(*port) {
+                Ok(processes) => processes
+                    .iter()
+                    .any(|process| is_same_target(&**process, &*target.killable)),
+                Err(_) => true,
+            },
+        )
+    }
+}
+
+/// Whether both are the same process or container.
+fn is_same_target(a: &dyn Killable, b: &dyn Killable) -> bool {
+    a.get_type() == b.get_type()
+        && match a.get_type() {
+            KillableType::Container => a.get_name() == b.get_name(),
+            KillableType::Process => a.get_pid().is_some() && a.get_pid() == b.get_pid(),
+        }
+}
+
+/// Decides how to go on when the container runtime can't be used.
+fn containers_unknown(error: Error, mode: Mode) -> Containers {
+    if mode == Mode::Auto {
+        if error.kind() == ErrorKind::PermissionDenied {
+            // That's normal for many users. The processes that forward the ports of
+            // containers belong to someone else then, so they can't be killed either.
+            debug!("Containers were not checked: {error}");
+            return Containers::None;
+        }
+        warn!("Containers were not checked: {error}");
+    }
+    Containers::Unknown(error)
+}
+
+/// Copies an error that applies to several ports, because it can't be cloned.
+fn copy_error(error: &Error) -> Error {
+    Error::new(error.kind(), error.to_string())
 }
 
 #[cfg(test)]
@@ -164,7 +489,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use nix::sys::signal::Signal;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     // ─── Mock implementations for testing orchestration logic ────────────
 
@@ -482,22 +808,35 @@ mod tests {
     #[test]
     fn test_find_killables_container_check_error() {
         let finder = FnProcessFinder {
-            finder: |_| Ok(vec![]),
+            finder: |_| {
+                let p: Box<dyn Killable> = Box::new(MockKillable::process("my_app"));
+                Ok(vec![p])
+            },
         };
         let ct = FnContainerOps {
             is_present: || Err(Error::other("container runtime error")),
-            find_containers: |_| Ok(vec![]),
+            find_containers: |_| panic!("The container runtime doesn't work"),
             kill_container: |_, _| Ok(true),
         };
         let kp = Killport::new(finder, ct);
-        let result = kp.find_target_killables(8080, Mode::Auto);
-        assert!(result.is_err());
+
+        // It's unknown whether a container uses the port.
+        let error = kp.find_target_killables(8080, Mode::Container).err();
+        assert_eq!(error.unwrap().to_string(), "container runtime error");
+
+        // Processes can still be found.
+        let results = kp.find_target_killables(8080, Mode::Auto).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].get_name(), "my_app");
     }
 
     #[test]
     fn test_find_killables_container_find_error() {
         let finder = FnProcessFinder {
-            finder: |_| Ok(vec![]),
+            finder: |_| {
+                let p: Box<dyn Killable> = Box::new(MockKillable::process("my_app"));
+                Ok(vec![p])
+            },
         };
         let ct = FnContainerOps {
             is_present: || Ok(true),
@@ -505,8 +844,63 @@ mod tests {
             kill_container: |_, _| Ok(true),
         };
         let kp = Killport::new(finder, ct);
-        let result = kp.find_target_killables(8080, Mode::Auto);
-        assert!(result.is_err());
+
+        let error = kp.find_target_killables(8080, Mode::Container).err();
+        assert_eq!(error.unwrap().to_string(), "container error");
+
+        let results = kp.find_target_killables(8080, Mode::Auto).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].get_name(), "my_app");
+    }
+
+    #[test]
+    fn test_find_killables_protects_containers() {
+        // What is found on a port that no container seems to use
+        let find = |processes: &'static [&'static str], runtime: Result<bool, ErrorKind>, mode| {
+            let finder = FnProcessFinder {
+                finder: move |_| {
+                    let processes = processes.iter().map(|name| MockKillable::process(name));
+                    Ok(processes.map(|p| Box::new(p) as _).collect())
+                },
+            };
+            let ct = FnContainerOps {
+                is_present: move || runtime.map_err(Error::from),
+                find_containers: |_| Ok(vec![]),
+                kill_container: |_, _| Ok(true),
+            };
+            match Killport::new(finder, ct).find_target_killables(8080, mode) {
+                Ok(found) => {
+                    let names: Vec<String> = found.iter().map(|p| p.get_name()).collect();
+                    names.join(", ")
+                }
+                Err(e) => e.to_string(),
+            }
+        };
+        let no_answer = Err(ErrorKind::TimedOut);
+
+        // All containers depend on it.
+        let backend = &["com.docker.backend"];
+        for runtime in [Ok(true), Ok(false), no_answer] {
+            assert_eq!(
+                find(backend, runtime, Mode::Auto),
+                "In use by 'com.docker.backend', which containers depend on. \
+                 Use --mode process to kill it anyway"
+            );
+            assert_eq!(find(backend, runtime, Mode::Process), "com.docker.backend");
+        }
+        let both = &["com.docker.backend", "node"];
+        assert_eq!(find(both, Ok(true), Mode::Auto), "node");
+
+        // It belongs to one container, but that one should be killed instead.
+        let proxy = &["docker-proxy"];
+        assert_eq!(find(proxy, Ok(true), Mode::Auto), "docker-proxy");
+        assert_eq!(find(proxy, Ok(false), Mode::Auto), "docker-proxy");
+        assert_eq!(find(proxy, no_answer, Mode::Process), "docker-proxy");
+        assert_eq!(
+            find(proxy, no_answer, Mode::Auto),
+            "In use by 'docker-proxy', which containers depend on. \
+             Use --mode process to kill it anyway"
+        );
     }
 
     // ─── Orchestration Tests: kill_service_by_port ───────────────────────
@@ -678,5 +1072,347 @@ mod tests {
         let kp = Killport::new(finder, ct);
         let result = kp.kill_service_by_port(8080, signal(), Mode::Container, false);
         assert!(result.is_err());
+    }
+
+    // ─── Orchestration Tests: kill_services_by_ports ─────────────────────
+
+    /// A process that writes down what happens to it.
+    #[derive(Clone)]
+    struct LoggedProcess {
+        name: &'static str,
+        pid: Option<u32>,
+        /// How often it still runs when asked.
+        running: Rc<Cell<usize>>,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl LoggedProcess {
+        fn new(name: &'static str, pid: u32) -> Self {
+            Self {
+                name,
+                pid: Some(pid),
+                running: Rc::default(),
+                log: Rc::default(),
+            }
+        }
+
+        fn running(self, times: usize) -> Self {
+            self.running.set(times);
+            self
+        }
+
+        fn log_to(mut self, other: &Self) -> Self {
+            self.log = other.log.clone();
+            self
+        }
+
+        fn log(&self) -> String {
+            self.log.borrow().join(", ")
+        }
+    }
+
+    impl Killable for LoggedProcess {
+        fn kill(&self, signal: KillportSignal) -> Result<bool, Error> {
+            self.log
+                .borrow_mut()
+                .push(format!("{signal} {}", self.name));
+            match self.name {
+                "protected" => Err(Error::new(ErrorKind::PermissionDenied, "EPERM")),
+                "vanished" => Ok(false),
+                _ => Ok(true),
+            }
+        }
+
+        fn get_type(&self) -> KillableType {
+            KillableType::Process
+        }
+
+        fn get_name(&self) -> String {
+            self.name.to_string()
+        }
+
+        fn get_pid(&self) -> Option<u32> {
+            self.pid
+        }
+
+        fn is_running(&self) -> Result<bool, Error> {
+            self.log.borrow_mut().push(format!("check {}", self.name));
+            let running = self.running.get();
+            self.running.set(running.saturating_sub(1));
+            Ok(running > 0)
+        }
+    }
+
+    /// Finds each process on the ports next to it.
+    #[allow(clippy::type_complexity)]
+    fn processes(
+        processes: Vec<(LoggedProcess, Vec<u16>)>,
+    ) -> FnProcessFinder<impl Fn(u16) -> Result<Vec<Box<dyn Killable>>, Error>> {
+        FnProcessFinder {
+            finder: move |port| {
+                Ok(processes
+                    .iter()
+                    .filter(|(_, ports)| ports.contains(&port))
+                    .map(|(process, _)| Box::new(process.clone()) as Box<dyn Killable>)
+                    .collect())
+            },
+        }
+    }
+
+    /// Writes results as "port: name outcome, name outcome; port: ...".
+    fn describe(results: Vec<PortResult>) -> String {
+        let describe_target = |target: Target| match target.outcome {
+            Ok(outcome) => format!("{} {outcome:?}", target.name),
+            Err(e) => format!("{} {:?}", target.name, e.kind()),
+        };
+        let describe_port = |result: PortResult| match result.targets {
+            Ok(targets) => {
+                let targets: Vec<String> = targets.into_iter().map(describe_target).collect();
+                format!("{}: {}", result.port, targets.join(", "))
+            }
+            Err(e) => format!("{}: {e}", result.port),
+        };
+        let ports: Vec<String> = results.into_iter().map(describe_port).collect();
+        ports.join("; ")
+    }
+
+    #[test]
+    fn test_kill_services_process_on_several_ports() {
+        let app = LoggedProcess::new("app", 42);
+        let kp = Killport::new(processes(vec![(app.clone(), vec![1, 3])]), no_containers());
+        let results = kp.kill_services_by_ports(&[1, 2, 3], signal(), Mode::Auto, false);
+        assert_eq!(describe(results), "1: app Killed; 2: ; 3: app Killed");
+        assert_eq!(app.log(), "SIGKILL app, check app");
+    }
+
+    #[test]
+    fn test_kill_services_repeated_port() {
+        let app = LoggedProcess::new("app", 42);
+        let kp = Killport::new(processes(vec![(app.clone(), vec![1])]), no_containers());
+        let results = kp.kill_services_by_ports(&[1, 2, 1, 2], signal(), Mode::Auto, false);
+        assert_eq!(describe(results), "1: app Killed; 2: ");
+        assert_eq!(app.log(), "SIGKILL app, check app");
+    }
+
+    #[test]
+    fn test_kill_services_different_processes_with_the_same_name() {
+        let first = LoggedProcess::new("node", 42);
+        let second = LoggedProcess::new("node", 43).log_to(&first);
+        let mut unknown = LoggedProcess::new("node", 0).log_to(&first);
+        unknown.pid = None;
+        let found = vec![
+            (first.clone(), vec![1]),
+            (second, vec![1, 2]),
+            (unknown, vec![1, 2]),
+        ];
+        let kp = Killport::new(processes(found), no_containers());
+        let results = kp.kill_services_by_ports(&[1, 2], signal(), Mode::Auto, false);
+        assert_eq!(
+            describe(results),
+            "1: node Killed, node Killed, node Killed; 2: node Killed, node Killed"
+        );
+        // Without a process ID there is no telling whether it's the same one.
+        assert_eq!(first.log().matches("SIGKILL").count(), 4);
+    }
+
+    #[test]
+    fn test_kill_services_container_on_several_ports() {
+        let kills = Cell::new(0);
+        let ct = FnContainerOps {
+            is_present: || Ok(true),
+            find_containers: |_| {
+                Ok(vec![Container {
+                    name: "nginx".to_string(),
+                }])
+            },
+            kill_container: |_, _| {
+                kills.set(kills.get() + 1);
+                Ok(true)
+            },
+        };
+        let kp = Killport::new(processes(vec![]), ct);
+        let results = kp.kill_services_by_ports(&[80, 443], signal(), Mode::Auto, false);
+        assert_eq!(describe(results), "80: nginx Killed; 443: nginx Killed");
+        assert_eq!(kills.get(), 1);
+    }
+
+    #[test]
+    fn test_kill_services_signals_all_before_waiting() {
+        let server = LoggedProcess::new("server", 42).running(2);
+        let worker = LoggedProcess::new("worker", 43).log_to(&server);
+        let found = vec![(server.clone(), vec![1]), (worker, vec![1])];
+        let kp = Killport::new(processes(found), no_containers());
+        let results = kp.kill_services_by_ports(&[1], signal(), Mode::Auto, false);
+        assert_eq!(describe(results), "1: server Killed, worker Killed");
+        assert_eq!(
+            server.log(),
+            "SIGKILL server, SIGKILL worker, check server, check server, check server, check worker"
+        );
+    }
+
+    #[test]
+    fn test_kill_services_one_failure_does_not_stop_the_rest() {
+        let found = vec![
+            (LoggedProcess::new("vanished", 1), vec![1, 2]),
+            (LoggedProcess::new("protected", 2), vec![1]),
+            (LoggedProcess::new("app", 3), vec![1]),
+        ];
+        let kp = Killport::new(processes(found), no_containers());
+        let results = kp.kill_services_by_ports(&[1, 2], signal(), Mode::Auto, false);
+        assert_eq!(
+            describe(results),
+            "1: protected PermissionDenied, app Killed; 2: "
+        );
+    }
+
+    #[test]
+    fn test_kill_services_still_running() {
+        for (signal, expected) in [
+            (
+                "SIGTERM",
+                "Sent SIGTERM to process 'app', but it's still running 0 seconds later. \
+                 Run killport without --signal to force it to stop",
+            ),
+            (
+                "SIGKILL",
+                "Sent SIGKILL to process 'app', but it's still running 0 seconds later",
+            ),
+        ] {
+            let app = LoggedProcess::new("app", 42).running(usize::MAX);
+            let mut kp = Killport::new(processes(vec![(app, vec![1, 2])]), no_containers());
+            kp.exit_timeout = Duration::from_millis(50);
+            let signal: KillportSignal = signal.parse().unwrap();
+
+            let results = kp.kill_services_by_ports(&[1, 2], signal.clone(), Mode::Auto, false);
+            assert_eq!(describe(results), "1: app TimedOut; 2: app TimedOut");
+
+            let result = kp.kill_service_by_port(1, signal, Mode::Auto, false);
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn test_kill_services_stopped_listening() {
+        // What is on the port after the process got the signal
+        #[derive(Clone, Copy)]
+        enum Later {
+            Nothing,
+            AnotherProcess,
+            Unknown,
+        }
+        for (later, expected) in [
+            (Later::Nothing, "1: app StoppedListening"),
+            (Later::AnotherProcess, "1: app StoppedListening"),
+            (Later::Unknown, "1: app TimedOut"),
+        ] {
+            let app = LoggedProcess::new("app", 42).running(usize::MAX);
+            let lookups = Cell::new(0);
+            let finder = FnProcessFinder {
+                finder: |_| {
+                    lookups.set(lookups.get() + 1);
+                    match later {
+                        _ if lookups.get() == 1 => Ok(vec![Box::new(app.clone()) as _]),
+                        Later::Nothing => Ok(vec![]),
+                        Later::AnotherProcess => {
+                            Ok(vec![Box::new(LoggedProcess::new("app", 43)) as _])
+                        }
+                        Later::Unknown => Err(ErrorKind::PermissionDenied.into()),
+                    }
+                },
+            };
+            let mut kp = Killport::new(finder, no_containers());
+            kp.exit_timeout = Duration::from_millis(50);
+            let signal = "SIGTERM".parse().unwrap();
+            let results = kp.kill_services_by_ports(&[1], signal, Mode::Auto, false);
+            assert_eq!(describe(results), expected);
+        }
+    }
+
+    #[test]
+    fn test_kill_services_signal_that_does_not_end_a_program() {
+        let reloaded = LoggedProcess::new("nginx", 42).running(usize::MAX);
+        let killed = LoggedProcess::new("node", 43);
+        let found = vec![(reloaded, vec![1]), (killed, vec![2])];
+        let mut kp = Killport::new(processes(found), no_containers());
+        kp.exit_timeout = Duration::from_millis(50);
+        let signal = "SIGHUP".parse().unwrap();
+        let results = kp.kill_services_by_ports(&[1, 2], signal, Mode::Auto, false);
+        assert_eq!(describe(results), "1: nginx Signaled; 2: node Killed");
+    }
+
+    #[test]
+    fn test_kill_services_container_that_keeps_running() {
+        struct Stubborn;
+        impl ContainerOps for Stubborn {
+            fn is_available(&self) -> Result<bool, Error> {
+                Ok(true)
+            }
+            fn find_target_containers(&self, _: u16) -> Result<Vec<Container>, Error> {
+                Ok(vec![Container {
+                    name: "db".to_string(),
+                }])
+            }
+            fn kill_container(&self, _: &str, _: KillportSignal) -> Result<bool, Error> {
+                Ok(true)
+            }
+            fn is_container_running(&self, name: &str) -> Result<bool, Error> {
+                Ok(name == "db")
+            }
+        }
+        let mut kp = Killport::new(processes(vec![]), Stubborn);
+        kp.exit_timeout = Duration::from_millis(50);
+        let signal = "SIGTERM".parse().unwrap();
+        let result = kp.kill_service_by_port(1, signal, Mode::Auto, false);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Sent SIGTERM to container 'db', but it's still running 0 seconds later. \
+             Run killport without --signal to force it to stop"
+        );
+    }
+
+    #[test]
+    fn test_kill_services_dry_run() {
+        let app = LoggedProcess::new("app", 42);
+        let kp = Killport::new(processes(vec![(app.clone(), vec![1, 2])]), no_containers());
+        let results = kp.kill_services_by_ports(&[1, 2], signal(), Mode::Auto, true);
+        assert_eq!(describe(results), "1: app WouldKill; 2: app WouldKill");
+        assert_eq!(app.log(), "");
+    }
+
+    #[test]
+    fn test_kill_services_asks_broken_container_runtime_once() {
+        // Each attempt can take seconds, so there must not be one for each port.
+        let checks = Cell::new(0);
+        let lookups = Cell::new(0);
+        let runtime = |works: bool| FnContainerOps {
+            is_present: {
+                let checks = &checks;
+                move || {
+                    checks.set(checks.get() + 1);
+                    works
+                        .then_some(true)
+                        .ok_or_else(|| Error::new(ErrorKind::TimedOut, "no answer"))
+                }
+            },
+            find_containers: |_| {
+                lookups.set(lookups.get() + 1);
+                Err(Error::new(ErrorKind::TimedOut, "no answer"))
+            },
+            kill_container: |_, _| Ok(true),
+        };
+
+        // It doesn't respond at all.
+        let kp = Killport::new(processes(vec![]), runtime(false));
+        let results = kp.kill_services_by_ports(&[1, 2], signal(), Mode::Container, false);
+        assert_eq!(describe(results), "1: no answer; 2: no answer");
+        let results = kp.kill_services_by_ports(&[1, 2], signal(), Mode::Auto, false);
+        assert_eq!(describe(results), "1: ; 2: ");
+        assert_eq!((checks.get(), lookups.get()), (2, 0));
+
+        // It stops responding later.
+        let kp = Killport::new(processes(vec![]), runtime(true));
+        let results = kp.kill_services_by_ports(&[1, 2], signal(), Mode::Container, false);
+        assert_eq!(describe(results), "1: no answer; 2: no answer");
+        assert_eq!((checks.get(), lookups.get()), (3, 1));
     }
 }

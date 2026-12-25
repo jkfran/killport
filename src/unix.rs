@@ -1,9 +1,15 @@
-use crate::killable::{Killable, KillableType};
+use crate::killable::{Killable, KillableType, PERMISSION_HINT};
+#[cfg(target_os = "linux")]
+use crate::linux::is_running;
+#[cfg(target_os = "macos")]
+use crate::macos::is_running;
 use crate::signal::KillportSignal;
-use log::info;
+use log::{info, warn};
+use nix::errno::Errno;
 use nix::sys::signal::kill;
-use nix::unistd::Pid;
-use std::io::Error;
+use nix::unistd::{Pid, Uid};
+use std::collections::HashSet;
+use std::io::{Error, ErrorKind};
 
 /// Process type shared amongst unix-like operating systems
 #[derive(Debug)]
@@ -28,12 +34,21 @@ impl Killable for UnixProcess {
     fn kill(&self, signal: KillportSignal) -> Result<bool, Error> {
         info!("Killing process '{}' with PID {}", self.name, self.pid);
 
-        kill(self.pid, signal.0).map(|_| true).map_err(|e| {
-            Error::other(format!(
-                "Failed to kill process '{}' with PID {}: {}",
-                self.name, self.pid, e
-            ))
-        })
+        match kill(self.pid, signal.0) {
+            Ok(()) => Ok(true),
+            // It exited after it was found.
+            Err(Errno::ESRCH) => Ok(false),
+            Err(e) => {
+                let mut message = format!(
+                    "Failed to kill process '{}' with PID {}: {}",
+                    self.name, self.pid, e
+                );
+                if e == Errno::EPERM && !Uid::effective().is_root() {
+                    message = format!("{message}. {PERMISSION_HINT}");
+                }
+                Err(Error::new(Error::from(e).kind(), message))
+            }
+        }
     }
 
     /// Returns the type of the killable target.
@@ -46,6 +61,52 @@ impl Killable for UnixProcess {
     fn get_name(&self) -> String {
         self.name.to_string()
     }
+
+    fn get_pid(&self) -> Option<u32> {
+        self.pid.as_raw().try_into().ok()
+    }
+
+    fn is_running(&self) -> Result<bool, Error> {
+        Ok(is_running(self.pid))
+    }
+}
+
+/// Completes the search for the processes that listen on `port`.
+///
+/// The system tells everyone which sockets are in use, but not by which process.
+/// `unseen_sockets` are the ones on the port that didn't show up in any process.
+/// Without this step the port would seem to be free.
+///
+/// # Arguments
+///
+/// * `processes` - The processes that were found.
+/// * `port` - The port that was searched for.
+/// * `unseen_sockets` - The sockets whose process wasn't found.
+/// * `list_sockets` - Lists all sockets that listen on a port.
+pub(crate) fn finish_search(
+    processes: Vec<UnixProcess>,
+    port: u16,
+    unseen_sockets: &HashSet<u64>,
+    list_sockets: impl Fn(u16) -> HashSet<u64>,
+) -> Result<Vec<UnixProcess>, Error> {
+    // They may have been closed during the search, so look again.
+    if unseen_sockets.is_empty() || unseen_sockets.is_disjoint(&list_sockets(port)) {
+        return Ok(processes);
+    }
+
+    let owner = if Uid::effective().is_root() {
+        "the kernel or by a process that killport can't see".to_string()
+    } else {
+        format!("a process that you don't have permission to access. {PERMISSION_HINT}")
+    };
+    if processes.is_empty() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("In use by {owner}"),
+        ));
+    }
+    warn!("Port {port}: Also in use by {owner}");
+    Ok(processes)
 }
 
 #[cfg(test)]
@@ -105,19 +166,85 @@ mod tests {
     }
 
     #[test]
-    fn test_unix_process_kill_nonexistent_pid() {
-        // Use a very high PID that is unlikely to exist
-        let process = UnixProcess::new(Pid::from_raw(4_000_000), "nonexistent".to_string());
-        let result = process.kill(KillportSignal(Signal::SIGTERM));
-        assert!(result.is_err());
+    fn test_unix_process_kill_already_gone() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let process = UnixProcess::new(Pid::from_raw(child.id() as i32), "true".to_string());
+        assert!(!process.kill(KillportSignal(Signal::SIGTERM)).unwrap());
+        assert!(!Killable::is_running(&process).unwrap());
     }
 
     #[test]
     fn test_unix_process_kill_permission_denied() {
+        if Uid::effective().is_root() {
+            eprintln!("skipping: root is allowed to kill PID 1");
+            return;
+        }
         // PID 1 (init/launchd) should return EPERM for non-root users
         let process = UnixProcess::new(Pid::from_raw(1), "init".to_string());
-        let result = process.kill(KillportSignal(Signal::SIGTERM));
-        assert!(result.is_err());
+        let error = process.kill(KillportSignal(Signal::SIGTERM)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().ends_with("Try again with sudo"),
+            "Got: {}",
+            error
+        );
+    }
+
+    #[test]
+    fn test_unix_process_get_pid() {
+        let process = UnixProcess::new(Pid::from_raw(1234), "test".to_string());
+        assert_eq!(process.get_pid(), Some(1234));
+    }
+
+    #[test]
+    fn test_unix_process_is_running() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = UnixProcess::new(Pid::from_raw(child.id() as i32), "sleep".to_string());
+        assert!(Killable::is_running(&process).unwrap());
+
+        // Until its parent collects it, the process keeps its PID and can still
+        // be sent signals.
+        assert!(process.kill(KillportSignal(Signal::SIGKILL)).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(process.kill(KillportSignal(Signal::SIGKILL)).unwrap());
+        assert!(!Killable::is_running(&process).unwrap());
+
+        child.wait().unwrap();
+        assert!(!Killable::is_running(&process).unwrap());
+    }
+
+    #[test]
+    fn test_finish_search() {
+        let search = |found: usize, unseen: &[u64], now: &[u64]| {
+            let processes = (0..found)
+                .map(|_| UnixProcess::new(Pid::from_raw(1234), "test".to_string()))
+                .collect();
+            let now: HashSet<u64> = now.iter().copied().collect();
+            let unseen = unseen.iter().copied().collect();
+            finish_search(processes, 80, &unseen, |_| now.clone())
+        };
+
+        // Nothing is hidden.
+        assert_eq!(search(0, &[], &[]).unwrap().len(), 0);
+        assert_eq!(search(1, &[], &[7]).unwrap().len(), 1);
+        // The socket was closed during the search, or replaced by another one.
+        assert_eq!(search(0, &[7], &[]).unwrap().len(), 0);
+        assert_eq!(search(0, &[7], &[8]).unwrap().len(), 0);
+        // What was found can still be killed.
+        assert_eq!(search(1, &[7], &[7]).unwrap().len(), 1);
+        // The port is in use, although no process was found.
+        let error = search(0, &[7], &[7, 8]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let expected = if Uid::effective().is_root() {
+            "In use by the kernel or by a process that killport can't see"
+        } else {
+            "In use by a process that you don't have permission to access. Try again with sudo"
+        };
+        assert_eq!(error.to_string(), expected);
     }
 
     #[test]

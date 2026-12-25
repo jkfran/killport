@@ -4,13 +4,32 @@ use std::fmt::Display;
 use std::io::Error;
 use tokio::runtime::Builder;
 
+/// What to do when killport isn't allowed to see or kill something.
+pub(crate) const PERMISSION_HINT: &str = if cfg!(windows) {
+    "Try again as Administrator"
+} else {
+    "Try again with sudo"
+};
+
 /// Interface for killable targets such as native processes and containers.
 pub trait Killable {
+    /// Sends `signal` to the target. Returns `false` if it was already gone.
     fn kill(&self, signal: KillportSignal) -> Result<bool, Error>;
 
     fn get_type(&self) -> KillableType;
 
     fn get_name(&self) -> String;
+
+    /// Returns the process ID, which tells processes with the same name apart.
+    fn get_pid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the target is still running. It can take a while to exit after
+    /// `kill`, or ignore the signal.
+    fn is_running(&self) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +64,11 @@ impl Killable for Container {
 
     fn get_name(&self) -> String {
         self.name.to_string()
+    }
+
+    fn is_running(&self) -> Result<bool, Error> {
+        let rt = Builder::new_current_thread().enable_all().build()?;
+        Self::is_running(&rt, &self.name)
     }
 }
 

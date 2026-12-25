@@ -1,17 +1,17 @@
-use crate::killable::{Killable, KillableType};
-use log::info;
+use crate::killable::{Killable, KillableType, PERMISSION_HINT};
+use log::{info, warn};
 use std::{
     alloc::{alloc, dealloc, Layout},
     collections::{HashMap, HashSet},
     ffi::c_void,
-    io::{Error, Result},
+    io::{Error, ErrorKind, Result},
     ptr::addr_of,
     slice,
 };
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, FALSE, HANDLE, INVALID_HANDLE_VALUE,
-        NO_ERROR, WIN32_ERROR,
+        NO_ERROR, WAIT_TIMEOUT, WIN32_ERROR,
     },
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_MODULE,
@@ -25,9 +25,16 @@ use windows_sys::Win32::{
             CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32,
             TH32CS_SNAPPROCESS,
         },
-        Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
+        Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        },
     },
 };
+
+/// The System process. It owns the sockets of drivers, and of programs that use
+/// the web server that is part of Windows (HTTP.sys), such as IIS.
+const SYSTEM_PID: u32 = 4;
 
 /// Represents a windows native process
 #[derive(Debug)]
@@ -44,7 +51,8 @@ impl WindowsProcess {
 
 /// Finds the processes listening on the specified `port`.
 ///
-/// Returns a `Vec` of native processes.
+/// Returns a `Vec` of native processes. It's an error if the port is in use, but
+/// only by Windows itself.
 ///
 /// # Arguments
 ///
@@ -66,6 +74,19 @@ pub fn find_target_processes(port: u16) -> Result<Vec<WindowsProcess>> {
         // Find processes in the UDP IPv6 table
         use_extended_table::<MIB_UDP6TABLE_OWNER_MODULE>(port, &mut pids)?;
 
+        // The System process can't and shouldn't be terminated.
+        if pids.remove(&SYSTEM_PID) {
+            const OWNER: &str = "Windows itself, which can't be killed. \
+                If it's a website, stop it in IIS or the program that runs it";
+            if pids.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("In use by {OWNER}"),
+                ));
+            }
+            warn!("Port {port}: Also in use by {OWNER}");
+        }
+
         let mut processes: Vec<WindowsProcess> = Vec::with_capacity(pids.len());
 
         for pid in pids {
@@ -86,10 +107,7 @@ pub fn find_target_processes(port: u16) -> Result<Vec<WindowsProcess>> {
 
 impl Killable for WindowsProcess {
     fn kill(&self, _signal: crate::signal::KillportSignal) -> Result<bool> {
-        unsafe {
-            kill_process(self)?;
-        }
-        Ok(true)
+        unsafe { kill_process(self) }
     }
 
     fn get_type(&self) -> KillableType {
@@ -98,6 +116,23 @@ impl Killable for WindowsProcess {
 
     fn get_name(&self) -> String {
         self.name.to_string()
+    }
+
+    fn get_pid(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
+    fn is_running(&self) -> Result<bool> {
+        unsafe {
+            let handle: HANDLE = OpenProcess(PROCESS_SYNCHRONIZE, FALSE, self.pid);
+            if handle.is_null() {
+                return is_process_running(self.pid);
+            }
+            // The handle is signaled once the process has exited.
+            let is_running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+            CloseHandle(handle);
+            Ok(is_running)
+        }
     }
 }
 
@@ -240,46 +275,45 @@ impl Drop for WindowsProcessesSnapshot {
 
 /// Kills a process with the provided process ID
 ///
+/// Returns `false` if it was already gone.
+///
 /// # Arguments
 ///
 /// * `process` - The process
-unsafe fn kill_process(process: &WindowsProcess) -> Result<()> {
+unsafe fn kill_process(process: &WindowsProcess) -> Result<bool> {
     info!("Killing process {}:{}", process.get_name(), process.pid);
 
     // Open the process handle with intent to terminate
     let handle: HANDLE = OpenProcess(PROCESS_TERMINATE, FALSE, process.pid);
-    if handle.is_null() {
-        // If the process just isn't running we can ignore the error
-        if !is_process_running(process.pid)? {
-            return Ok(());
-        }
+    let terminated = !handle.is_null() && TerminateProcess(handle, 0) != FALSE;
 
-        let error: WIN32_ERROR = GetLastError();
-        return Err(Error::other(format!(
-            "Failed to obtain handle to process {}:{}: {:#x}",
-            process.get_name(),
-            process.pid,
-            error
-        )));
+    // Any other call can replace the last error, so get it first
+    let error = Error::last_os_error();
+
+    if !handle.is_null() {
+        // Close the handle now that its no longer needed
+        CloseHandle(handle);
     }
 
-    // Terminate the process
-    let result = TerminateProcess(handle, 0);
-
-    // Close the handle now that its no longer needed
-    CloseHandle(handle);
-
-    if result == FALSE {
-        let error: WIN32_ERROR = GetLastError();
-        return Err(Error::other(format!(
-            "Failed to terminate process {}:{}: {:#x}",
-            process.get_name(),
-            process.pid,
-            error
-        )));
+    if terminated {
+        return Ok(true);
     }
 
-    Ok(())
+    // If the process just isn't running we can ignore the error
+    if !process.is_running()? {
+        return Ok(false);
+    }
+
+    let mut message = format!(
+        "Failed to kill process '{}' with PID {}: {}",
+        process.get_name(),
+        process.pid,
+        error
+    );
+    if error.kind() == ErrorKind::PermissionDenied {
+        message = format!("{message}. {PERMISSION_HINT}");
+    }
+    Err(Error::new(error.kind(), message))
 }
 
 /// Reads the extended table of the specified generic [`TableClass`] iterating
@@ -419,11 +453,10 @@ macro_rules! impl_get_processes {
                 .for_each(|element| {
                     // Convert the port value
                     let local_port: u16 = (element.dwLocalPort as u16).to_be();
-                    // PID 0 ([System Process]) and PID 4 (System, which owns
-                    // kernel sockets) can't and shouldn't be terminated, and
-                    // opening PID 0 fails with 0x57.
+                    // PID 0 ([System Process]) isn't a real process. It gets the
+                    // sockets whose process is gone.
                     let pid = element.dwOwningPid;
-                    if local_port == port && pid != 0 && pid != 4 {
+                    if local_port == port && pid != 0 {
                         pids.insert(pid);
                     }
                 });

@@ -5,7 +5,9 @@ use std::net::UdpSocket;
 use std::net::{TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
 use utils::start_udp_listener;
-use utils::{get_available_port, is_process_alive, start_tcp_listener};
+use utils::{
+    create_docker_config, get_available_port, is_process_alive, start_listener, start_tcp_listener,
+};
 
 use tempfile::tempdir;
 
@@ -212,6 +214,293 @@ fn test_kill_multiple_ports_all_empty() {
             "No service found using port {}\nNo service found using port {}\n",
             port1, port2
         ));
+}
+
+#[test]
+fn test_kill_one_process_on_several_ports() {
+    let ports = [get_available_port(), get_available_port()];
+    let tempdir = tempdir().unwrap();
+    let _child = start_listener(tempdir.path(), &ports, "nothing special");
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args(ports.map(|port| port.to_string())).assert();
+    let output = command.get_output();
+    assert_match(&output.stdout, "Successfully killed", ports[0]);
+    assert_match(&output.stdout, "Successfully killed", ports[1]);
+    command.success();
+}
+
+#[test]
+fn test_repeated_port_is_only_reported_once() {
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let _child = start_listener(tempdir.path(), &[port], "nothing special");
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args([port.to_string(), port.to_string()]).assert();
+    let output = command.get_output();
+    assert_match(&output.stdout, "Successfully killed", port);
+    assert_eq!(output.stdout.iter().filter(|c| **c == b'\n').count(), 1);
+    command.success();
+}
+
+// ─── Waiting For The Process To Exit ─────────────────────────────────────────
+
+#[test]
+fn test_port_is_free_after_kill() {
+    for _ in 0..5 {
+        let port = get_available_port();
+        let tempdir = tempdir().unwrap();
+        let _child = start_listener(tempdir.path(), &[port], "nothing special");
+
+        let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+        cmd.args([port.to_string()]).assert().success();
+        if let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
+            panic!(
+                "Port {} is still in use after killport is done: {}",
+                port, e
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_waits_for_process_that_exits_late() {
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let mut child = start_listener(tempdir.path(), &[port], "exits a second after SIGTERM");
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args([&port.to_string(), "-s", "sigterm"]).assert();
+    assert_match(&command.get_output().stdout, "Successfully killed", port);
+    command.success();
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "killport didn't wait for the process to exit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_process_that_ignores_the_signal_is_an_error() {
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let _child = start_listener(tempdir.path(), &[port], "ignores SIGTERM");
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args([&port.to_string(), "-s", "sigterm"]).assert();
+    let output = command.get_output();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Port {}: Sent SIGTERM to process", port))
+            && stderr.contains("it's still running"),
+        "Got: {}",
+        stderr
+    );
+    assert!(output.stdout.is_empty(), "Got: {:?}", output.stdout);
+    command.code(1);
+
+    // The signal that can't be ignored still works.
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args([port.to_string()]).assert().success();
+    assert_match(&command.get_output().stdout, "Successfully killed", port);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_process_that_only_closes_its_port() {
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let child = start_listener(tempdir.path(), &[port], "only stops listening on SIGTERM");
+
+    // The port is free, which is what counts, but the process wasn't killed.
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args([&port.to_string(), "-s", "sigterm"]).assert();
+    let stdout = String::from_utf8_lossy(&command.get_output().stdout).to_string();
+    assert!(
+        stdout.starts_with("Stopped process '")
+            && stdout.ends_with(&format!(
+                "' from listening on port {}, but it's still running\n",
+                port
+            )),
+        "Got: {}",
+        stdout
+    );
+    command.success();
+    assert!(is_process_alive(child.id()));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_signal_that_does_not_end_the_process() {
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let child = start_listener(tempdir.path(), &[port], "reloads on SIGHUP");
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd.args([&port.to_string(), "-s", "sighup"]).assert();
+    assert_match(&command.get_output().stdout, "Sent SIGHUP to", port);
+    command.success();
+    assert!(is_process_alive(child.id()));
+}
+
+// ─── Ports Of Other Users ────────────────────────────────────────────────────
+// See permission_test.rs for the real thing, which needs sudo.
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_port_of_a_process_that_can_not_be_seen() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: nothing can be hidden from root");
+        return;
+    }
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let _child = start_listener(tempdir.path(), &[port], "hides its sockets");
+
+    for extra in ["--mode=auto", "--mode=process", "--dry-run", "--no-fail"] {
+        let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+        cmd.args([&port.to_string(), extra])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(format!(
+                "Port {}: In use by a process that you don't have permission to access. Try again with sudo\n",
+                port
+            ));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_port_of_windows_itself() {
+    use std::time::Duration;
+
+    // This uses the web server that is part of Windows. IIS works the same way.
+    let port = get_available_port();
+    let script = format!(
+        "$server = New-Object System.Net.HttpListener; \
+         $server.Prefixes.Add('http://localhost:{port}/'); \
+         $server.Start(); Start-Sleep 60"
+    );
+    let _server = utils::MockProcess(
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        utils::wait_for_tcp_port(port, Duration::from_secs(30)),
+        "The web server did not start on port {}",
+        port
+    );
+
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    cmd.arg(port.to_string())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "Port {}: In use by Windows itself, which can't be killed. \
+             If it's a website, stop it in IIS or the program that runs it\n",
+            port
+        ));
+}
+
+// ─── Finding Docker ──────────────────────────────────────────────────────────
+// See container_integration_test.rs for the rest, which needs Docker.
+
+#[test]
+fn test_docker_on_another_computer_is_ignored() {
+    let port = get_available_port();
+    let tempdir = tempdir().unwrap();
+    let remote = TcpListener::bind("127.0.0.1:0").unwrap();
+    remote.set_nonblocking(true).unwrap();
+    let host = format!("tcp://{}", remote.local_addr().unwrap());
+
+    let mut by_host = assert_cmd::cargo_bin_cmd!("killport");
+    by_host.env("DOCKER_HOST", &host);
+    let mut by_context = assert_cmd::cargo_bin_cmd!("killport");
+    by_context
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
+        .env(
+            "DOCKER_CONFIG",
+            create_docker_config(tempdir.path(), "remote", Some(&host)),
+        );
+
+    for mut cmd in [by_host, by_context] {
+        // The result depends on whether this computer has Docker.
+        cmd.args([&port.to_string(), "--mode", "container"])
+            .output()
+            .unwrap();
+        assert!(
+            remote.accept().is_err(),
+            "killport must not kill containers on another computer"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_docker_that_does_not_respond() {
+    let ports = [get_available_port(), get_available_port()];
+    let tempdir = tempdir().unwrap();
+    let _child = start_listener(tempdir.path(), &ports, "nothing special");
+
+    // Accepts connections, because the system does that, but never answers.
+    let socket = tempdir.path().join("docker.sock");
+    let _docker = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let docker_host = format!("unix://{}", socket.display());
+    let message = "Docker didn't respond within 5 seconds";
+
+    // It's unknown whether a container uses the ports.
+    let started = std::time::Instant::now();
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    cmd.args(ports.map(|port| port.to_string()))
+        .args(["--mode", "container"])
+        .env("DOCKER_HOST", &docker_host)
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "Port {}: {message}\nPort {}: {message}\n",
+            ports[0], ports[1]
+        ));
+
+    // Processes can still be killed. This time, the current context leads to Docker.
+    let mut cmd = assert_cmd::cargo_bin_cmd!("killport");
+    let command = cmd
+        .args(ports.map(|port| port.to_string()))
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
+        .env(
+            "DOCKER_CONFIG",
+            create_docker_config(tempdir.path(), "slow", Some(&docker_host)),
+        )
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success()
+        .stderr(format!("Containers were not checked: {message}\n"));
+    assert_match(
+        &command.get_output().stdout,
+        "Successfully killed",
+        ports[0],
+    );
+    assert_match(
+        &command.get_output().stdout,
+        "Successfully killed",
+        ports[1],
+    );
+
+    // Docker is only waited for once per run, not once per port.
+    assert!(
+        started.elapsed().as_secs() < 18,
+        "Took {:?}",
+        started.elapsed()
+    );
 }
 
 // ─── Signal Handling ─────────────────────────────────────────────────────────

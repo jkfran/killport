@@ -51,6 +51,12 @@ Cannot be caught or ignored.
 |---|---|
 | `SIGKILL` | Kill signal — immediate, unconditional termination |
 
+## What killport expects
+
+`SIGKILL`, `SIGTERM`, `SIGINT`, `SIGQUIT` and `SIGABRT` are meant to end a program. killport waits up to 5 seconds until it has exited, and reports an error if it's still running.
+
+Programs can use the other signals for something else. Many servers reload their configuration when they get a `SIGHUP`, for example. If the program is still running a second later, killport just reports that it sent the signal.
+
 ## Usage
 
 ```sh

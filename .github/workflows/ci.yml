@@ -70,6 +70,9 @@ jobs:
         run: cargo test --lib
       - name: Run integration tests
         run: cargo test --tests
+      - name: Run tests with a port of another user
+        if: runner.os != 'Windows'
+        run: cargo test --test permission_test -- --ignored
       - name: Run doc tests
         run: cargo test --doc
 
@@ -98,7 +101,7 @@ jobs:
         run: cargo test --test container_integration_test -- --ignored
 
   # ──────────────────────────────────────────────
-  # Job 5: Docker Integration Tests
+  # Job 5: Docker Integration Tests, and the same with Podman
   # ──────────────────────────────────────────────
   docker-tests:
     name: Docker Integration Tests
@@ -113,6 +116,13 @@ jobs:
         run: docker pull nginx:alpine
       - name: Run container integration tests
         run: cargo test --test container_integration_test -- --ignored
+      - name: Run container integration tests with Podman
+        run: |
+          systemctl --user start podman.socket
+          export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
+          docker version
+          docker pull nginx:alpine
+          cargo test --test container_integration_test -- --ignored
 
   # ──────────────────────────────────────────────
   # Job 6: Code Coverage

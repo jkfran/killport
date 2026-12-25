@@ -7,11 +7,11 @@
 use clap::Parser;
 use log::error;
 use log::LevelFilter;
-use std::io::Write;
+use std::io::{Error, Write};
 use std::process::exit;
 
 use killport::cli::{service_descriptors, KillPortArgs};
-use killport::killport::Killport;
+use killport::killport::{Killport, Outcome};
 
 fn main() {
     // Reset SIGPIPE to default behavior so piping output (e.g., `killport 8080 | head`)
@@ -64,31 +64,43 @@ fn main() {
     // port must not prevent the remaining ports from being processed.
     let mut any_not_found = false;
     let mut any_error = false;
+    let mut report_error = |port: u16, err: Error| {
+        error!("Port {}: {}", port, err);
+        any_error = true;
+    };
 
-    for port in args.ports {
-        match killport.kill_service_by_port(port, args.signal.clone(), args.mode, args.dry_run) {
-            Ok(killed_services) => {
-                if killed_services.is_empty() {
-                    println!("No {} found using port {}", service_type_singular, port);
-                    any_not_found = true;
-                } else {
-                    for (killable_type, name) in killed_services {
-                        let action = if args.dry_run {
-                            "Would kill"
-                        } else {
-                            "Successfully killed"
-                        };
-                        println!(
-                            "{} {} '{}' listening on port {}",
-                            action, killable_type, name, port
-                        );
+    let signal = &args.signal;
+    let results =
+        killport.kill_services_by_ports(&args.ports, signal.clone(), args.mode, args.dry_run);
+
+    for result in results {
+        let port = result.port;
+        match result.targets {
+            Ok(targets) if targets.is_empty() => {
+                println!("No {} found using port {}", service_type_singular, port);
+                any_not_found = true;
+            }
+            Ok(targets) => {
+                for target in targets {
+                    let name = format!("{} '{}'", target.target_type, target.name);
+                    match target.outcome {
+                        Ok(Outcome::Killed) => {
+                            println!("Successfully killed {name} listening on port {port}")
+                        }
+                        Ok(Outcome::WouldKill) => {
+                            println!("Would kill {name} listening on port {port}")
+                        }
+                        Ok(Outcome::Signaled) => {
+                            println!("Sent {signal} to {name} listening on port {port}")
+                        }
+                        Ok(Outcome::StoppedListening) => println!(
+                            "Stopped {name} from listening on port {port}, but it's still running"
+                        ),
+                        Err(err) => report_error(port, err),
                     }
                 }
             }
-            Err(err) => {
-                error!("Port {}: {}", port, err);
-                any_error = true;
-            }
+            Err(err) => report_error(port, err),
         }
     }
 

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - Unreleased
+
+### Fixed
+- A program that uses several of the given ports is reported for each of them. `killport 3000 3001` used to kill it, but then said that nothing was found on the second port and exited with code 2
+- killport no longer says "Successfully killed" while the program is still running. It waits up to 5 seconds until the program has exited, so the port is free when killport is done. If the program is still running, that's an error with exit code 1
+- If a port is in use by a process of another user, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
+- killport no longer hangs if Docker doesn't respond. It gives up after 5 seconds and continues with processes, unless you use `--mode container`
+- Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running
+
+### Changed
+- Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill
+- killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
+- In auto mode, killport doesn't kill processes that all containers depend on, such as Docker Desktop or `dockerd`. Use `--mode process` if you want that
+- If a process on a port can't be killed, the others on that port still are
+- Building killport needs Rust 1.88 or newer (it was 1.86)
+
+### Dependencies
+- Updated every direct dependency to its latest version, including bollard 0.22, libproc 0.15, nix 0.32 and windows-sys 0.101. Indirect ones are as new as the crates that use them allow
+- Turned off features that killport doesn't use, which leaves 142 packages instead of 181
+
 ## [2.0.4] - 2026-12-25
 
 ### Fixed

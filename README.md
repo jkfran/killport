@@ -109,8 +109,8 @@ killport --no-fail 8080
 | Code | Meaning |
 |---|---|
 | `0` | Target(s) found and killed (or `--no-fail` was used) |
-| `1` | Error (permission denied, internal failure, etc.) |
-| `2` | No matching process or container found on the specified port(s) |
+| `1` | Error: a target is still running, belongs to another user, etc. |
+| `2` | No matching process or container found on at least one of the ports |
 
 ### How it works
 
@@ -118,11 +118,24 @@ In **auto mode** (default), killport:
 
 1. Checks if a container runtime is available
 2. If containers are found on the port, kills only the containers (port forwarder processes like `docker-proxy` or `OrbStack Helper` are automatically skipped)
-3. If no containers are found, falls back to killing native processes
+3. If no containers are found, falls back to killing native processes, but not the ones that all containers depend on, such as Docker Desktop
 
 Use `--mode process` or `--mode container` to target only one type.
 
+killport waits until everything it killed has exited, so the port is free when it's done. If something is still running after 5 seconds, it tells you. Some [signals](SIGNALS.md) aren't meant to end a program, so killport just sends those.
+
 Only processes listening on the port are killed. A program that just has an outgoing connection from that port number is left alone (TCP only on Windows, which doesn't report which UDP sockets are connected).
+
+### Container runtimes
+
+killport uses the same Docker as the `docker` command: the one that `DOCKER_HOST` or the current Docker context points to, if it's on this computer. That covers Docker Desktop, OrbStack and Colima.
+
+For Podman on Linux, start its Docker-compatible API and point `DOCKER_HOST` to it:
+
+```sh
+systemctl --user enable --now podman.socket
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
+```
 
 ## Shell completions
 

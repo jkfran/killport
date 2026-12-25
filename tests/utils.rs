@@ -2,9 +2,37 @@
 
 use std::io::ErrorKind;
 use std::net::{TcpListener, UdpSocket};
+use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command as SystemCommand};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use std::{fs::File, io::Write, path::Path, thread};
+use std::{fs, fs::File, io::Write, path::Path, path::PathBuf, thread};
+
+/// Makes sure that no program is started while a port is being opened.
+///
+/// On macOS, that program could inherit the port, because a socket can't be opened
+/// and protected against this in one step. killport would then kill the mock process
+/// of another test.
+fn lock_ports() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts a program for a test.
+fn spawn(command: &mut SystemCommand) -> Child {
+    // The background jobs of a shell ignore SIGINT, and so do the programs they start.
+    #[cfg(unix)]
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let _lock = lock_ports();
+    command
+        .spawn()
+        .unwrap_or_else(|e| panic!("Failed to start {:?}: {}", command, e))
+}
 
 /// Returns a port that is free for both TCP and UDP.
 ///
@@ -12,12 +40,14 @@ use std::{fs::File, io::Write, path::Path, thread};
 /// program holds over UDP would get that program killed.
 pub fn get_available_port() -> u16 {
     loop {
+        let lock = lock_ports();
         let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port 0");
         let port = listener.local_addr().unwrap().port();
         if udp_port_in_use("0.0.0.0", port) || udp_port_in_use("::", port) {
             continue;
         }
         drop(listener);
+        drop(lock);
         // Small delay to ensure the OS releases the port
         thread::sleep(Duration::from_millis(50));
         return port;
@@ -57,28 +87,163 @@ pub fn is_process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Compiles a mock Rust source file and spawns it as a child process.
-fn compile_and_spawn(tempdir_path: &Path, source: &str, binary_name: &str) -> Child {
+/// Compiles a mock Rust source file and returns the path of the binary.
+fn compile(tempdir_path: &Path, source: &str, binary_name: &str) -> PathBuf {
     let source_path = tempdir_path.join(format!("{}.rs", binary_name));
     let mut file = File::create(&source_path).expect("Failed to create source file");
     file.write_all(source.as_bytes())
         .expect("Failed to write source code");
 
-    let status = SystemCommand::new("rustc")
-        .args([
-            source_path.to_str().unwrap(),
-            "--out-dir",
-            tempdir_path.to_str().unwrap(),
-        ])
-        .status()
-        .expect("Failed to compile the mock process");
+    let status = spawn(SystemCommand::new("rustc").args([
+        source_path.to_str().unwrap(),
+        "--out-dir",
+        tempdir_path.to_str().unwrap(),
+    ]))
+    .wait()
+    .unwrap();
 
     assert!(status.success(), "Compilation of mock process failed");
 
-    let binary_path = tempdir_path.join(binary_name);
-    SystemCommand::new(binary_path)
-        .spawn()
-        .expect("Failed to start the mock process")
+    tempdir_path.join(binary_name)
+}
+
+/// Compiles a mock Rust source file and spawns it as a child process.
+fn compile_and_spawn(tempdir_path: &Path, source: &str, binary_name: &str) -> Child {
+    let binary = compile(tempdir_path, source, binary_name);
+    spawn(&mut SystemCommand::new(binary))
+}
+
+/// A program that listens on several ports. `BEHAVIOR` is what makes it special.
+const LISTENER: &str = r#"
+    #![allow(unused)]
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::{thread, time::Duration};
+
+    static SIGNALED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(_: i32) {
+        SIGNALED.store(true, SeqCst);
+    }
+
+    #[cfg(unix)]
+    extern "C" {
+        fn signal(number: i32, handler: usize) -> usize;
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        fn prctl(option: i32, value: usize) -> i32;
+    }
+
+    fn main() {
+        // The test goes on once the ports are open, so everything else comes first.
+        #[cfg(unix)]
+        match "BEHAVIOR" {
+            "ignores SIGTERM" => unsafe { signal(15, 1); },
+            "exits a second after SIGTERM" | "only stops listening on SIGTERM" => unsafe {
+                signal(15, on_signal as *const () as usize);
+            },
+            "reloads on SIGHUP" => unsafe { signal(1, on_signal as *const () as usize); },
+            // PR_SET_DUMPABLE: only root can see its open files and sockets now.
+            #[cfg(target_os = "linux")]
+            "hides its sockets" => unsafe { prctl(4, 0); },
+            _ => {}
+        }
+
+        let ports: &[u16] = &[PORTS];
+        let mut listeners: Vec<_> = ports
+            .iter()
+            .map(|port| TcpListener::bind(("127.0.0.1", *port)).expect("Failed to bind"))
+            .collect();
+
+        loop {
+            thread::sleep(Duration::from_millis(10));
+            if SIGNALED.load(SeqCst) {
+                match "BEHAVIOR" {
+                    "exits a second after SIGTERM" => {
+                        thread::sleep(Duration::from_secs(1));
+                        return;
+                    }
+                    "only stops listening on SIGTERM" => listeners.clear(),
+                    _ => {}
+                }
+            }
+        }
+    }
+"#;
+
+/// Compiles a mock process that listens on all of the given TCP ports (IPv4).
+///
+/// See `LISTENER` for what `behavior` can be.
+pub fn compile_listener(tempdir_path: &Path, ports: &[u16], behavior: &str) -> PathBuf {
+    let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+    let source = LISTENER
+        .replace("BEHAVIOR", behavior)
+        .replace("PORTS", &ports.join(", "));
+    compile(tempdir_path, &source, "mock_process")
+}
+
+/// Creates Docker settings whose current context points to `host`, or doesn't exist.
+///
+/// Returns the folder for the `DOCKER_CONFIG` environment variable.
+pub fn create_docker_config(tempdir_path: &Path, name: &str, host: Option<&str>) -> PathBuf {
+    let config = tempdir_path.join(name);
+    let context = config.join("contexts").join("meta").join(name);
+    fs::create_dir_all(&context).unwrap();
+    fs::write(
+        config.join("config.json"),
+        format!(r#"{{"currentContext": "{name}"}}"#),
+    )
+    .unwrap();
+    if let Some(host) = host {
+        fs::write(
+            context.join("meta.json"),
+            format!(r#"{{"Name": "{name}", "Endpoints": {{"docker": {{"Host": "{host}"}}}}}}"#),
+        )
+        .unwrap();
+    }
+    config
+}
+
+/// A mock process that doesn't outlive its test, even if the test fails.
+pub struct MockProcess(pub Child);
+
+impl Deref for MockProcess {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for MockProcess {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for MockProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts a mock process that listens on all of the given TCP ports (IPv4).
+///
+/// See `LISTENER` for what `behavior` can be.
+pub fn start_listener(tempdir_path: &Path, ports: &[u16], behavior: &str) -> MockProcess {
+    let binary = compile_listener(tempdir_path, ports, behavior);
+    let child = MockProcess(spawn(&mut SystemCommand::new(binary)));
+    for port in ports {
+        assert!(
+            wait_for_tcp_port(*port, Duration::from_secs(5)),
+            "TCP listener did not start on port {} within timeout",
+            port
+        );
+    }
+    child
 }
 
 /// Generates and starts a mock Rust application that listens on a given TCP port (IPv4).
