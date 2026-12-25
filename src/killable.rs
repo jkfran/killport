@@ -1,7 +1,8 @@
 use crate::container::Container;
 use crate::signal::KillportSignal;
+use log::warn;
 use std::fmt::Display;
-use std::io::Error;
+use std::io::{Error, ErrorKind};
 use tokio::runtime::Builder;
 
 /// What to do when killport isn't allowed to see or kill something.
@@ -10,6 +11,33 @@ pub(crate) const PERMISSION_HINT: &str = if cfg!(windows) {
 } else {
     "Try again with sudo"
 };
+
+/// Reports that `port` is in use by something that killport can't or shouldn't kill.
+///
+/// It's an error if there is nothing else on the port, and a warning otherwise.
+///
+/// # Arguments
+///
+/// * `port` - The port that was searched for.
+/// * `targets` - What was found on the port, and can be killed.
+/// * `owner` - Who else uses the port, if anyone, and what to do about it.
+pub(crate) fn check_other_owner<T>(
+    port: u16,
+    targets: Vec<T>,
+    owner: Option<String>,
+) -> Result<Vec<T>, Error> {
+    match owner {
+        Some(owner) if targets.is_empty() => Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("In use by {owner}"),
+        )),
+        Some(owner) => {
+            warn!("Port {port}: Also in use by {owner}");
+            Ok(targets)
+        }
+        None => Ok(targets),
+    }
+}
 
 /// Interface for killable targets such as native processes and containers.
 pub trait Killable {

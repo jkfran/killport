@@ -1,15 +1,16 @@
-use crate::killable::{Killable, KillableType, PERMISSION_HINT};
+use crate::killable::{check_other_owner, Killable, KillableType, PERMISSION_HINT};
 #[cfg(target_os = "linux")]
 use crate::linux::is_running;
 #[cfg(target_os = "macos")]
 use crate::macos::is_running;
 use crate::signal::KillportSignal;
-use log::{info, warn};
+use log::info;
 use nix::errno::Errno;
 use nix::sys::signal::kill;
 use nix::unistd::{Pid, Uid};
 use std::collections::HashSet;
-use std::io::{Error, ErrorKind};
+use std::io::Error;
+use std::path::Path;
 
 /// Process type shared amongst unix-like operating systems
 #[derive(Debug)]
@@ -71,17 +72,26 @@ impl Killable for UnixProcess {
     }
 }
 
+/// Whether the process is the one that runs the services of the system.
+///
+/// It listens for services that only start when they are needed. A signal can make
+/// it reboot the system, or stop working. In a container, PID 1 can be any program.
+fn is_service_manager(process: &UnixProcess) -> bool {
+    process.pid == Pid::from_raw(1)
+        && (cfg!(target_os = "macos") || Path::new("/run/systemd/system").exists())
+}
+
 /// Completes the search for the processes that listen on `port`.
 ///
-/// The system tells everyone which sockets are in use, but not by which process.
-/// `unseen_sockets` are the ones on the port that didn't show up in any process.
-/// Without this step the port would seem to be free.
+/// It's an error if the port is in use, but only by something that can't be seen or
+/// shouldn't be killed.
 ///
 /// # Arguments
 ///
 /// * `processes` - The processes that were found.
 /// * `port` - The port that was searched for.
-/// * `unseen_sockets` - The sockets whose process wasn't found.
+/// * `unseen_sockets` - The sockets on the port that weren't found in any process.
+///   The system tells everyone which sockets are in use, but not by whom.
 /// * `list_sockets` - Lists all sockets that listen on a port.
 pub(crate) fn finish_search(
     processes: Vec<UnixProcess>,
@@ -89,30 +99,37 @@ pub(crate) fn finish_search(
     unseen_sockets: &HashSet<u64>,
     list_sockets: impl Fn(u16) -> HashSet<u64>,
 ) -> Result<Vec<UnixProcess>, Error> {
-    // They may have been closed during the search, so look again.
-    if unseen_sockets.is_empty() || unseen_sockets.is_disjoint(&list_sockets(port)) {
-        return Ok(processes);
-    }
+    let (managers, processes): (Vec<_>, Vec<_>) =
+        processes.into_iter().partition(is_service_manager);
+    let manager = managers.first().map(|_| {
+        let owner = if cfg!(target_os = "macos") {
+            "launchd, which starts a service when it's needed. \
+             Turn off the service instead, in System Settings or with launchctl"
+        } else {
+            "systemd, which starts a service when it's needed. \
+             Stop its socket unit instead, which 'systemctl list-sockets' shows"
+        };
+        owner.to_string()
+    });
+    let processes = check_other_owner(port, processes, manager)?;
 
-    let owner = if Uid::effective().is_root() {
-        "the kernel or by a process that killport can't see".to_string()
-    } else {
-        format!("a process that you don't have permission to access. {PERMISSION_HINT}")
-    };
-    if processes.is_empty() {
-        return Err(Error::new(
-            ErrorKind::PermissionDenied,
-            format!("In use by {owner}"),
-        ));
-    }
-    warn!("Port {port}: Also in use by {owner}");
-    Ok(processes)
+    // They may have been closed during the search, so look again.
+    let is_unseen = !unseen_sockets.is_empty() && !unseen_sockets.is_disjoint(&list_sockets(port));
+    let unseen = is_unseen.then(|| {
+        if Uid::effective().is_root() {
+            "the kernel or by a process that killport can't see".to_string()
+        } else {
+            format!("a process that you don't have permission to access. {PERMISSION_HINT}")
+        }
+    });
+    check_other_owner(port, processes, unseen)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use nix::sys::signal::Signal;
+    use std::io::ErrorKind;
 
     #[test]
     fn test_unix_process_new() {
@@ -245,6 +262,27 @@ mod tests {
             "In use by a process that you don't have permission to access. Try again with sudo"
         };
         assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn test_finish_search_service_manager() {
+        if !is_service_manager(&UnixProcess::new(Pid::from_raw(1), "init".to_string())) {
+            eprintln!("skipping: this system doesn't use systemd");
+            return;
+        }
+        let search = |pids: &[i32]| {
+            let processes = pids
+                .iter()
+                .map(|pid| UnixProcess::new(Pid::from_raw(*pid), "test".to_string()))
+                .collect();
+            finish_search(processes, 22, &HashSet::new(), |_| HashSet::new())
+        };
+        let error = search(&[1]).unwrap_err().to_string();
+        assert!(error.contains("which starts a service"), "Got: {error}");
+
+        let processes = search(&[1, 1234]).unwrap();
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].get_pid(), Some(1234));
     }
 
     #[test]

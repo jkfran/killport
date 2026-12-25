@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill
 - killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
 - In auto mode, killport doesn't kill processes that all containers depend on, such as Docker Desktop or `dockerd`. Use `--mode process` if you want that
+- If a port is held by `systemd` or `launchd` for a service that starts on demand, such as SSH, killport tells you to stop the service. As root, it used to send the signal to `systemd` or `launchd`, and some signals reboot the system
 - If a process on a port can't be killed, the others on that port still are
 - Building killport needs Rust 1.88 or newer (it was 1.86)
 

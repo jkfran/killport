@@ -1,5 +1,5 @@
-use crate::killable::{Killable, KillableType, PERMISSION_HINT};
-use log::{info, warn};
+use crate::killable::{check_other_owner, Killable, KillableType, PERMISSION_HINT};
+use log::info;
 use std::{
     alloc::{alloc, dealloc, Layout},
     collections::{HashMap, HashSet},
@@ -75,17 +75,7 @@ pub fn find_target_processes(port: u16) -> Result<Vec<WindowsProcess>> {
         use_extended_table::<MIB_UDP6TABLE_OWNER_MODULE>(port, &mut pids)?;
 
         // The System process can't and shouldn't be terminated.
-        if pids.remove(&SYSTEM_PID) {
-            const OWNER: &str = "Windows itself, which can't be killed. \
-                If it's a website, stop it in IIS or the program that runs it";
-            if pids.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    format!("In use by {OWNER}"),
-                ));
-            }
-            warn!("Port {port}: Also in use by {OWNER}");
-        }
+        let is_system = pids.remove(&SYSTEM_PID);
 
         let mut processes: Vec<WindowsProcess> = Vec::with_capacity(pids.len());
 
@@ -99,7 +89,12 @@ pub fn find_target_processes(port: u16) -> Result<Vec<WindowsProcess>> {
             processes.push(WindowsProcess::new(pid, process_name));
         }
 
-        processes
+        let system = is_system.then(|| {
+            "Windows itself, which can't be killed. \
+             If it's a website, stop it in IIS or the program that runs it"
+                .to_string()
+        });
+        check_other_owner(port, processes, system)?
     };
 
     Ok(processes)

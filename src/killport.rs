@@ -1,5 +1,5 @@
 use crate::container::{is_container_runtime, is_port_forwarder, Container};
-use crate::killable::{Killable, KillableType};
+use crate::killable::{check_other_owner, Killable, KillableType};
 #[cfg(target_os = "linux")]
 use crate::linux::find_target_processes;
 #[cfg(target_os = "macos")]
@@ -329,17 +329,13 @@ impl<P: ProcessFinder, D: ContainerOps> Killport<P, D> {
             let name = process.get_name();
             is_container_runtime(&name) || (is_unknown && is_port_forwarder(&name))
         });
-        if let Some(process) = protected.first() {
-            let owner = format!(
+        let owner = protected.first().map(|process| {
+            format!(
                 "'{}', which containers depend on. Use --mode process to kill it anyway",
                 process.get_name()
-            );
-            if others.is_empty() {
-                return Err(Error::other(format!("In use by {owner}")));
-            }
-            warn!("Port {port}: Also in use by {owner}");
-        }
-        Ok(others)
+            )
+        });
+        check_other_owner(port, others, owner)
     }
 
     /// Sends `signal` to all targets, and waits for them to exit.
