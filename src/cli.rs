@@ -1,382 +1,206 @@
-use clap::{Parser, ValueEnum};
-use clap_verbosity_flag::{Verbosity, WarnLevel};
-use core::fmt;
+// build.rs uses this file too, so it can only use these parts of the crate.
+use crate::{Mode, PortRange, Signal};
 
-use crate::signal::KillportSignal;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{ArgAction, Parser, ValueHint};
+use std::time::Duration;
 
-/// Modes of operation for killport.
-#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
-pub enum Mode {
-    Auto,
-    Process,
-    Container,
-}
+/// How many ports a range can have if it isn't just listed. It's a protection against
+/// typing errors.
+pub const MAX_PORTS: usize = 1024;
 
-impl fmt::Display for Mode {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let variant = match *self {
-            Mode::Auto => "auto",
-            Mode::Process => "process",
-            Mode::Container => "container",
-        };
-        write!(f, "{}", variant)
-    }
-}
+/// Examples for the help and the man page.
+pub const EXAMPLES: &str = "  \
+  killport 3000               Kill what listens on port 3000
+  killport 3000-3010 :8080    Kill what listens on any of these ports
+  killport https              Kill what listens on the port of HTTPS
+  killport --graceful 3000    Let it finish its work first, if that doesn't take too long
+  killport --list             List all ports that are in use";
 
-/// Returns appropriate service descriptors based on the mode.
-///
-/// # Arguments
-/// * `mode` - The mode of operation.
-///
-/// # Returns
-/// * `(singular, plural)` - Tuple containing singular and plural forms of the service description.
-pub fn service_descriptors(mode: Mode) -> (&'static str, &'static str) {
-    match mode {
-        Mode::Auto => ("service", "services"),
-        Mode::Process => ("process", "processes"),
-        Mode::Container => ("container", "containers"),
-    }
-}
+/// The meaning of the exit codes.
+pub const EXIT_CODES: &str = "  \
+  0  It worked
+  1  Something went wrong, or something still uses a port
+  2  Nothing uses one of the ports, or a whole range of them";
 
-/// `killport` utility.
-#[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
-pub struct KillPortArgs {
-    /// A list of port numbers to kill processes on.
+/// Kills the processes and containers that listen on a port
+#[derive(Debug, Parser)]
+#[command(
+    name = "killport",
+    version,
+    after_help = format!("Examples:\n{EXAMPLES}\n\nExit codes:\n{EXIT_CODES}")
+)]
+pub struct Args {
+    /// A port, a range such as 3000-3010, or the name of a service, such as http
     #[arg(
-        name = "ports",
-        help = "The list of port numbers to kill processes or containers on",
-        required = true,
-        value_parser = clap::value_parser!(u16).range(1..)
+        value_name = "PORT",
+        required_unless_present = "list",
+        value_hint = ValueHint::Other
     )]
-    pub ports: Vec<u16>,
+    pub ports: Vec<PortRange>,
 
-    /// Operation mode.
+    /// List what uses these ports, or any port, without killing it
     #[arg(
+        short,
         long,
-        short = 'm',
-        help = "Mode of operation: auto (default, kill both), process (only processes), container (only containers)",
-        default_value_t = Mode::Auto)]
+        conflicts_with_all = ["signal", "graceful", "timeout", "dry_run"]
+    )]
+    pub list: bool,
+
+    /// Look for processes, containers, or both (auto)
+    #[arg(
+        short,
+        long,
+        value_parser = PossibleValuesParser::new(Mode::NAMES).try_map(|name| name.parse::<Mode>()),
+        default_value_t
+    )]
     pub mode: Mode,
 
-    /// An option to specify the type of signal to be sent.
+    /// The signal to send, such as SIGTERM, TERM or 15
+    #[arg(
+        short,
+        long,
+        conflicts_with = "graceful",
+        value_hint = ValueHint::Other,
+        default_value_t = Signal::KILL
+    )]
+    pub signal: Signal,
+
+    /// Send a SIGTERM first, and a SIGKILL to what is still running after the timeout. On
+    /// Windows, only containers can finish their work first
+    #[arg(long)]
+    pub graceful: bool,
+
+    /// How long to wait until everything has stopped, or 0 to not check it [default: 5, or 1
+    /// for signals such as SIGHUP]
     #[arg(
         long,
-        short = 's',
-        name = "SIG",
-        help = "SIG is a signal name",
-        default_value = "sigkill",
-        value_parser = parse_signal
+        value_name = "SECONDS",
+        value_parser = parse_seconds,
+        value_hint = ValueHint::Other
     )]
-    pub signal: KillportSignal,
+    pub timeout: Option<Duration>,
 
-    /// A verbosity flag to control the level of logging output.
-    #[command(flatten)]
-    pub verbose: Verbosity<WarnLevel>,
-
-    /// Dry-run flag to only display what would be done without taking action.
-    #[arg(
-        long,
-        help = "Perform a dry run without killing any processes or containers"
-    )]
+    /// Show what would be killed, without killing it
+    #[arg(long)]
     pub dry_run: bool,
 
-    /// Do not exit with an error if no matching process or container is found.
-    #[arg(
-        long,
-        help = "Exit successfully even if no matching process or container is found"
-    )]
+    /// Don't treat it as a failure if nothing uses a port
+    #[arg(long)]
     pub no_fail: bool,
+
+    /// Print the results as JSON
+    #[arg(long)]
+    pub json: bool,
+
+    /// Show what killport does. Repeat it for more details
+    #[arg(short, long, action = ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Don't show warnings. Repeat it to hide errors, too
+    #[arg(short, long, action = ArgAction::Count, conflicts_with = "verbose")]
+    pub quiet: u8,
 }
 
-fn parse_signal(arg: &str) -> Result<KillportSignal, std::io::Error> {
-    arg.to_uppercase().parse()
+fn parse_seconds(text: &str) -> Result<Duration, &'static str> {
+    let seconds = text.parse().ok();
+    seconds
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .ok_or("this isn't a number of seconds")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
 
-    // ─── Mode Display ────────────────────────────────────────────────────
-
-    #[test]
-    fn test_mode_display_auto() {
-        assert_eq!(Mode::Auto.to_string(), "auto");
+    fn parse(arguments: &str) -> Result<Args, ErrorKind> {
+        let arguments = ["killport"].into_iter().chain(arguments.split_whitespace());
+        Args::try_parse_from(arguments).map_err(|e| e.kind())
     }
 
     #[test]
-    fn test_mode_display_process() {
-        assert_eq!(Mode::Process.to_string(), "process");
+    fn the_definition_is_valid() {
+        Args::command().debug_assert();
     }
 
     #[test]
-    fn test_mode_display_container() {
-        assert_eq!(Mode::Container.to_string(), "container");
-    }
-
-    // ─── Service Descriptors ─────────────────────────────────────────────
-
-    #[test]
-    fn test_service_descriptors_auto() {
-        assert_eq!(service_descriptors(Mode::Auto), ("service", "services"));
+    fn zsh_offers_options_after_a_port() {
+        // build.rs corrects this. If this fails after an update of clap_complete, try it in zsh:
+        // "killport 3000 --" and the Tab key.
+        let completions = include_str!(concat!(env!("OUT_DIR"), "/completions/_killport"));
+        assert!(completions.contains("'*:ports -- "), "{completions}");
     }
 
     #[test]
-    fn test_service_descriptors_process() {
-        assert_eq!(service_descriptors(Mode::Process), ("process", "processes"));
-    }
-
-    #[test]
-    fn test_service_descriptors_container() {
-        assert_eq!(
-            service_descriptors(Mode::Container),
-            ("container", "containers")
-        );
-    }
-
-    // ─── Signal Parsing ──────────────────────────────────────────────────
-
-    #[test]
-    fn test_parse_signal_sigkill() {
-        assert!(parse_signal("sigkill").is_ok());
-    }
-
-    #[test]
-    fn test_parse_signal_uppercase() {
-        assert!(parse_signal("SIGTERM").is_ok());
-    }
-
-    #[test]
-    fn test_parse_signal_mixed_case() {
-        assert!(parse_signal("SigInt").is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_parse_signal_invalid() {
-        assert!(parse_signal("NOTASIGNAL").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_parse_signal_empty() {
-        assert!(parse_signal("").is_err());
-    }
-
-    // ─── CLI Argument Parsing ────────────────────────────────────────────
-
-    #[test]
-    fn test_cli_args_single_port() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080"]).unwrap();
-        assert_eq!(args.ports, vec![8080]);
-    }
-
-    #[test]
-    fn test_cli_args_multiple_ports() {
-        let args = KillPortArgs::try_parse_from(["killport", "80", "443", "8080"]).unwrap();
-        assert_eq!(args.ports, vec![80, 443, 8080]);
-    }
-
-    #[test]
-    fn test_cli_args_no_ports_fails() {
-        assert!(KillPortArgs::try_parse_from(["killport"]).is_err());
-    }
-
-    #[test]
-    fn test_cli_args_port_zero() {
-        assert!(KillPortArgs::try_parse_from(["killport", "0"]).is_err());
-    }
-
-    #[test]
-    fn test_cli_args_port_one() {
-        let args = KillPortArgs::try_parse_from(["killport", "1"]).unwrap();
-        assert_eq!(args.ports, vec![1]);
-    }
-
-    #[test]
-    fn test_cli_args_port_65535() {
-        let args = KillPortArgs::try_parse_from(["killport", "65535"]).unwrap();
-        assert_eq!(args.ports, vec![65535]);
-    }
-
-    #[test]
-    fn test_cli_args_port_overflow() {
-        assert!(KillPortArgs::try_parse_from(["killport", "65536"]).is_err());
-    }
-
-    #[test]
-    fn test_cli_args_port_negative() {
-        assert!(KillPortArgs::try_parse_from(["killport", "-1"]).is_err());
-    }
-
-    #[test]
-    fn test_cli_args_port_string() {
-        assert!(KillPortArgs::try_parse_from(["killport", "abc"]).is_err());
-    }
-
-    #[test]
-    fn test_cli_args_mode_auto() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "--mode", "auto"]).unwrap();
+    fn ports_are_enough() {
+        let args = parse("80 3000-3010 :8080").unwrap();
+        assert_eq!(args.ports, [80.into(), (3000..=3010).into(), 8080.into()]);
         assert_eq!(args.mode, Mode::Auto);
+        assert_eq!(args.signal, Signal::KILL);
+        assert_eq!(args.timeout, None);
+        assert!(!args.list && !args.graceful && !args.dry_run && !args.no_fail && !args.json);
+        assert_eq!((args.verbose, args.quiet), (0, 0));
     }
 
     #[test]
-    fn test_cli_args_mode_process() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "--mode", "process"]).unwrap();
-        assert_eq!(args.mode, Mode::Process);
+    fn options_are_understood() {
+        for arguments in [
+            "80 --mode process --signal sigterm --verbose --verbose",
+            "-m process -s TERM -vv 80",
+            "-mprocess -s15 80 -vv",
+        ] {
+            let args = parse(arguments).unwrap();
+            assert_eq!(args.ports, [80.into()], "{arguments}");
+            assert_eq!(args.mode, Mode::Process, "{arguments}");
+            assert_eq!(args.signal, Signal::TERM, "{arguments}");
+            assert_eq!(args.verbose, 2, "{arguments}");
+        }
+        let args = parse("80 --graceful --timeout 2.5 --dry-run --no-fail --json -qq").unwrap();
+        assert_eq!(args.timeout, Some(Duration::from_millis(2500)));
+        assert!(args.graceful && args.dry_run && args.no_fail && args.json);
+        assert_eq!(args.quiet, 2);
+        assert_eq!(parse("80 --mode container").unwrap().mode, Mode::Container);
     }
 
     #[test]
-    fn test_cli_args_mode_container() {
-        let args =
-            KillPortArgs::try_parse_from(["killport", "8080", "--mode", "container"]).unwrap();
-        assert_eq!(args.mode, Mode::Container);
+    fn listing_works_without_ports() {
+        assert_eq!(parse("--list").unwrap().ports, []);
+        assert!(parse("-l 80 --json --mode process --no-fail").unwrap().list);
+        assert_eq!(parse("").unwrap_err(), ErrorKind::MissingRequiredArgument);
     }
 
     #[test]
-    fn test_cli_args_mode_invalid() {
-        assert!(KillPortArgs::try_parse_from(["killport", "8080", "--mode", "foobar"]).is_err());
+    fn contradictions_are_rejected() {
+        for arguments in [
+            "80 --graceful --signal sigterm",
+            "--list --graceful",
+            "--list --signal sigterm",
+            "--list --timeout 1",
+            "--list --dry-run",
+            "80 -v -q",
+        ] {
+            let error = parse(arguments).unwrap_err();
+            assert_eq!(error, ErrorKind::ArgumentConflict, "{arguments}");
+        }
     }
 
     #[test]
-    fn test_cli_args_mode_short_flag() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "-m", "process"]).unwrap();
-        assert_eq!(args.mode, Mode::Process);
-    }
-
-    #[test]
-    fn test_cli_args_mode_default() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080"]).unwrap();
-        assert_eq!(args.mode, Mode::Auto);
-    }
-
-    #[test]
-    fn test_cli_args_signal_default() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080"]).unwrap();
-        assert_eq!(args.signal.to_string().to_uppercase(), "SIGKILL");
-    }
-
-    #[test]
-    fn test_cli_args_signal_custom() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "-s", "sigterm"]).unwrap();
-        assert_eq!(args.signal.to_string().to_uppercase(), "SIGTERM");
-    }
-
-    #[test]
-    fn test_cli_args_dry_run_present() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "--dry-run"]).unwrap();
-        assert!(args.dry_run);
-    }
-
-    #[test]
-    fn test_cli_args_dry_run_absent() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080"]).unwrap();
-        assert!(!args.dry_run);
-    }
-
-    #[test]
-    fn test_cli_args_no_fail_present() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "--no-fail"]).unwrap();
-        assert!(args.no_fail);
-    }
-
-    #[test]
-    fn test_cli_args_no_fail_absent() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080"]).unwrap();
-        assert!(!args.no_fail);
-    }
-
-    #[test]
-    fn test_cli_args_combined_flags() {
-        let args = KillPortArgs::try_parse_from([
-            "killport",
-            "-m",
-            "process",
-            "-s",
-            "sigterm",
-            "--dry-run",
-            "8080",
-            "8081",
-        ])
-        .unwrap();
-        assert_eq!(args.ports, vec![8080, 8081]);
-        assert_eq!(args.mode, Mode::Process);
-        assert_eq!(args.signal.to_string().to_uppercase(), "SIGTERM");
-        assert!(args.dry_run);
-    }
-
-    #[test]
-    fn test_cli_args_help() {
-        let result = KillPortArgs::try_parse_from(["killport", "--help"]);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
-    }
-
-    #[test]
-    fn test_cli_args_version() {
-        let result = KillPortArgs::try_parse_from(["killport", "--version"]);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
-    }
-
-    // ─── Verbosity Flags ─────────────────────────────────────────────────
-
-    #[test]
-    fn test_verbosity_default_is_warn() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080"]).unwrap();
-        // Default level (WarnLevel) means log_level() returns Some(Warn)
-        assert_eq!(args.verbose.log_level(), Some(log::Level::Warn));
-    }
-
-    #[test]
-    fn test_verbosity_single_v_is_info() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "-v"]).unwrap();
-        assert_eq!(args.verbose.log_level(), Some(log::Level::Info));
-    }
-
-    #[test]
-    fn test_verbosity_double_v_is_debug() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "-vv"]).unwrap();
-        assert_eq!(args.verbose.log_level(), Some(log::Level::Debug));
-    }
-
-    #[test]
-    fn test_verbosity_triple_v_is_trace() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "-vvv"]).unwrap();
-        assert_eq!(args.verbose.log_level(), Some(log::Level::Trace));
-    }
-
-    #[test]
-    fn test_verbosity_single_q_is_error() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "-q"]).unwrap();
-        assert_eq!(args.verbose.log_level(), Some(log::Level::Error));
-    }
-
-    #[test]
-    fn test_verbosity_double_q_is_off() {
-        let args = KillPortArgs::try_parse_from(["killport", "8080", "-qq"]).unwrap();
-        assert_eq!(args.verbose.log_level(), None);
-    }
-
-    #[test]
-    fn test_mode_clone() {
-        let mode = Mode::Auto;
-        let cloned = mode;
-        assert_eq!(mode, cloned);
-    }
-
-    #[test]
-    fn test_mode_debug() {
-        let debug_str = format!("{:?}", Mode::Auto);
-        assert_eq!(debug_str, "Auto");
-    }
-
-    #[test]
-    fn test_mode_equality() {
-        assert_eq!(Mode::Auto, Mode::Auto);
-        assert_ne!(Mode::Auto, Mode::Process);
-        assert_ne!(Mode::Process, Mode::Container);
+    fn mistakes_are_rejected() {
+        for (arguments, expected) in [
+            ("0", ErrorKind::ValueValidation),
+            ("65536", ErrorKind::ValueValidation),
+            ("no-such-service", ErrorKind::ValueValidation),
+            ("-1", ErrorKind::UnknownArgument),
+            ("80 --mode foo", ErrorKind::InvalidValue),
+            ("80 --signal foo", ErrorKind::ValueValidation),
+            ("80 --timeout foo", ErrorKind::ValueValidation),
+            ("80 --timeout=-1", ErrorKind::ValueValidation),
+            ("80 --timeout inf", ErrorKind::ValueValidation),
+            ("80 --timeout nan", ErrorKind::ValueValidation),
+        ] {
+            assert_eq!(parse(arguments).unwrap_err(), expected, "{arguments}");
+        }
     }
 }

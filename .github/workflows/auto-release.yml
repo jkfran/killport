@@ -7,7 +7,14 @@ name: Auto Release
 # (AUTO_RELEASE_DEPLOY_KEY secret) so it triggers the normal CI workflow,
 # whose success then triggers the Release workflow (binaries + crates.io).
 #
+# Fixes on main that nobody has released yet are part of it. If there is more
+# than that, such as a new option, someone has to choose the next version.
+#
 # Nothing is released unless the full CI suite passes on the bump commit.
+#
+# There are two jobs, because whoever has the key can push to main. The first one
+# runs code of the new dependencies, so it doesn't get the key. It hands over the
+# changed files before that, so that this code can't decide what is pushed.
 
 on:
   schedule:
@@ -27,28 +34,42 @@ permissions:
   contents: read
 
 jobs:
-  auto-release:
+  prepare:
     name: Prepare automated release
     runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      version: ${{ steps.decide.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ssh-key: ${{ secrets.AUTO_RELEASE_DEPLOY_KEY }}
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: auto-release
 
       - name: Refresh dependencies (cargo update)
         id: update
+        env:
+          # The same as in dependabot.yml: there was time to notice malicious versions.
+          CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: 7 days
         run: |
           set -euo pipefail
-          cargo update --color never 2>&1 | tee /tmp/cargo-update.log
+          # Something newer can already be in use, such as a security fix. Cargo would go back
+          # to an older version, or fail. This can wait until next month.
+          if ! cargo update --color never 2>&1 | tee /tmp/cargo-update.log ||
+            grep -q 'Downgrading .* published ' /tmp/cargo-update.log; then
+            echo "::warning::The dependencies stay as they are, because of versions that are too new"
+            git checkout Cargo.lock
+            : > /tmp/cargo-update.log
+          fi
           if git diff --quiet Cargo.lock; then
             echo "lock_changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -66,28 +87,55 @@ jobs:
           LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
 
           # If the version in Cargo.toml has no published release yet, don't
-          # bump on top of it. That's normal for the hour or so a release takes;
-          # after a day it's stuck, and skipping would hide that every month.
+          # bump on top of it. That's normal for the hour or so a release takes,
+          # or if the changelog says that it's unreleased. Otherwise it's stuck
+          # after a day, and skipping would hide that every month.
           if ! gh release view "v$CURRENT" --json tagName > /dev/null 2>&1; then
             BUMPED_AT=$(git log -1 --format=%ct -G"^version = \"$CURRENT\"" -- Cargo.toml)
-            if [ $(($(date +%s) - BUMPED_AT)) -gt 86400 ]; then
+            AGE=$(($(date +%s) - BUMPED_AT))
+            if grep -qi "^## \[$CURRENT\].*unreleased" CHANGELOG.md; then
+              if [ "$AGE" -gt $((31 * 86400)) ]; then
+                echo "::error::v$CURRENT has been unreleased for more than a month. Give it a date in CHANGELOG.md; until then, users get no updates."
+                exit 1
+              fi
+              echo "CHANGELOG.md says that $CURRENT is unreleased; skipping."
+            elif [ "$AGE" -gt 86400 ]; then
               echo "::error::v$CURRENT was never released. Check the CI and Release runs on main; nothing ships until it is."
               exit 1
+            else
+              echo "Version $CURRENT is still being released; skipping."
             fi
-            echo "Version $CURRENT is still being released; skipping."
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          # It's too soon for another release. Whoever starts this by hand doesn't want to wait.
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ -n "$LAST_TAG" ]; then
+            RELEASED_AT=$(git log -1 --format=%ct "$LAST_TAG")
+            if [ $(($(date +%s) - RELEASED_AT)) -lt $((14 * 86400)) ]; then
+              echo "$LAST_TAG is less than two weeks old; skipping until next month."
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          # Only what is part of the program matters. A better README can wait.
           NEW_COMMITS=0
           if [ -n "$LAST_TAG" ]; then
-            NEW_COMMITS=$(git rev-list "$LAST_TAG"..HEAD --count)
+            NEW_COMMITS=$(git rev-list "$LAST_TAG"..HEAD --count -- Cargo.toml Cargo.lock build.rs src)
           fi
 
           if [ "$LOCK_CHANGED" = "false" ] && [ "$NEW_COMMITS" -eq 0 ]; then
-            echo "No dependency changes and no commits since $LAST_TAG; nothing to release."
+            echo "The program and its dependencies haven't changed since $LAST_TAG; nothing to release."
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          OTHER_CHANGES=$(awk '/^## \[/ { f = 0 } /^## \[Unreleased\]/ { f = 1 } f && /^### /' CHANGELOG.md \
+            | grep -vE '^### (Dependencies|Fixed|Security)' || true)
+          if [ -n "$OTHER_CHANGES" ]; then
+            echo "::error::CHANGELOG.md has unreleased changes that aren't just fixes. Choose the next version for them; until then, users get no updates."
+            exit 1
           fi
 
           IFS=. read -r MAJOR MINOR PATCH <<< "$CURRENT"
@@ -99,25 +147,6 @@ jobs:
             echo "last_tag=$LAST_TAG"
           } >> "$GITHUB_OUTPUT"
           echo "Will release v$NEW_VERSION (current v$CURRENT, $NEW_COMMITS commits since ${LAST_TAG:-the beginning})"
-
-      - name: Install cargo-audit
-        if: steps.decide.outputs.release == 'true'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-
-      # CI checks all of this again after the push, but by then a bad refresh is
-      # on main as a version that can't be released.
-      - name: Verify formatting, lints, tests, MSRV, and advisories
-        if: steps.decide.outputs.release == 'true'
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets --all-features -- -D warnings
-          cargo test
-          MSRV=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
-          rustup toolchain install "$MSRV" --profile minimal
-          cargo "+$MSRV" check --all-targets --locked
-          cargo audit
 
       - name: Bump version and update changelog
         if: steps.decide.outputs.release == 'true'
@@ -135,10 +164,8 @@ jobs:
           # Changelog entry: Dependabot merges since the last release, plus
           # transitive updates from this run's `cargo update` (capped).
           {
-            echo "### Dependencies"
-            echo ""
             if [ -n "$LAST_TAG" ]; then
-              git log "$LAST_TAG"..HEAD --pretty='%s' \
+              git log "$LAST_TAG"..HEAD --pretty='%s' -- Cargo.toml Cargo.lock \
                 | grep -iE '^(build|chore)\(deps\)|^bump ' | sed 's/^/- /' || true
             fi
             grep -E '^[[:space:]]+(Updating|Adding|Removing) ' /tmp/cargo-update.log \
@@ -147,35 +174,65 @@ jobs:
             if [ "${TOTAL:-0}" -gt 40 ]; then
               echo "- ...and $((TOTAL - 40)) more transitive updates"
             fi
-          } > /tmp/section.md
+          } > /tmp/list.md
+          TITLE=Dependencies
 
-          awk -v ver="$NEW_VERSION" -v date="$(date -u +%Y-%m-%d)" '
-            /^## \[Unreleased\]/ {
-              print
-              print ""
-              print "## [" ver "] - " date
-              print ""
+          # If nobody has written down what has changed, the names of the commits have to do.
+          WRITTEN=$(awk '/^## \[/ { f = 0 } f; /^## \[Unreleased\]/ { f = 1 }' CHANGELOG.md)
+          if [ ! -s /tmp/list.md ] && [ -z "$WRITTEN" ]; then
+            git log "$LAST_TAG"..HEAD --pretty='- %s' -- Cargo.toml Cargo.lock build.rs src > /tmp/list.md
+            TITLE=Changed
+          fi
+          if [ -s /tmp/list.md ]; then
+            { printf '\n### %s\n\n' "$TITLE"; cat /tmp/list.md; } > /tmp/section.md
+          fi
+
+          # The new entry comes first, and gets what is under "Unreleased".
+          awk -v heading="## [$NEW_VERSION] - $(date -u +%F)" '
+            /^## \[/ && !done {
+              done = 1
+              print "## [Unreleased]\n\n" heading
               while ((getline line < "/tmp/section.md") > 0) print line
-              next
+              if (/^## \[Unreleased\]/) next
+              print ""
             }
             { print }
-          ' CHANGELOG.md > /tmp/CHANGELOG.new && mv /tmp/CHANGELOG.new CHANGELOG.md
+          ' CHANGELOG.md > /tmp/CHANGELOG.new
+          mv /tmp/CHANGELOG.new CHANGELOG.md
 
-      - name: Commit and push release
-        if: steps.decide.outputs.release == 'true' && inputs.dry_run != true
-        env:
-          NEW_VERSION: ${{ steps.decide.outputs.version }}
+      - name: Hand over the changed files
+        if: steps.decide.outputs.release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            Cargo.toml
+            Cargo.lock
+            CHANGELOG.md
+          if-no-files-found: error
+          overwrite: true # in case of a re-run
+
+      - name: Install cargo-audit
+        if: steps.decide.outputs.release == 'true'
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-audit
+
+      # CI checks all of this again after the push, but by then a bad refresh is
+      # on main as a version that can't be released.
+      - name: Verify formatting, lints, tests, MSRV, and advisories
+        if: steps.decide.outputs.release == 'true'
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock CHANGELOG.md
-          git commit -m "Release v$NEW_VERSION: automated dependency refresh"
-          git push origin main
-          {
-            echo "## Released v$NEW_VERSION"
-            echo ""
-            echo "Pushed to main. CI must pass before the Release workflow publishes it."
-          } >> "$GITHUB_STEP_SUMMARY"
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          MSRV=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
+          rustup toolchain install "$MSRV" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-pc-windows-msvc
+          cargo "+$MSRV" check --all-targets --locked
+          cargo "+$MSRV" check --all-targets --locked --target aarch64-apple-darwin
+          cargo "+$MSRV" check --all-targets --locked --target x86_64-pc-windows-msvc
+          cargo audit
 
       - name: Dry run summary
         if: steps.decide.outputs.release == 'true' && inputs.dry_run == true
@@ -190,10 +247,44 @@ jobs:
             echo '```'
             echo ""
             echo "### Changelog entry"
-            cat /tmp/section.md
+            awk '/^## \[/ { n++; next } n == 2' CHANGELOG.md # below "Unreleased"
           } >> "$GITHUB_STEP_SUMMARY"
           git --no-pager diff
 
       - name: Nothing to release
         if: steps.decide.outputs.release != 'true'
         run: echo "## No release needed this cycle" >> "$GITHUB_STEP_SUMMARY"
+
+  push:
+    name: Push the release
+    needs: prepare
+    # It can be started from any branch, but only main may be released.
+    if: needs.prepare.outputs.release == 'true' && inputs.dry_run != true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ssh-key: ${{ secrets.AUTO_RELEASE_DEPLOY_KEY }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Commit and push release
+        env:
+          NEW_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          for file in Cargo.toml Cargo.lock CHANGELOG.md; do
+            cp "$RUNNER_TEMP/release/$file" "$file"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git commit -m "Release v$NEW_VERSION: automated dependency refresh"
+          git push origin HEAD:main
+          {
+            echo "## Released v$NEW_VERSION"
+            echo ""
+            echo "Pushed to main. CI must pass before the Release workflow publishes it."
+          } >> "$GITHUB_STEP_SUMMARY"

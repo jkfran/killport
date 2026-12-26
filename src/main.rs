@@ -1,103 +1,144 @@
-//! The `killport` command-line utility is designed to kill processes
-//! listening on specified ports.
-//!
-//! The utility accepts a list of port numbers as input and attempts to
-//! terminate any processes listening on those ports.
+//! The `killport` command.
 
-use clap::Parser;
-use log::error;
-use log::LevelFilter;
-use std::io::Write;
-use std::process::exit;
+mod cli;
+mod output;
 
-use killport::cli::{service_descriptors, KillPortArgs};
-use killport::killport::Killport;
+use killport::{KillOptions, Killport, Method, Mode, PortRange, Signal};
 
-fn main() {
-    // Reset SIGPIPE to default behavior so piping output (e.g., `killport 8080 | head`)
-    // exits silently instead of panicking with a broken pipe error.
-    #[cfg(unix)]
-    unsafe {
-        nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_DFL);
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
+use cli::Args;
+use log::{LevelFilter, error};
+use output::Entry;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+/// Something went wrong, or something still uses a port.
+const FAILED: u8 = 1;
+/// Nothing was found on one of the ports.
+const NOT_FOUND: u8 = 2;
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            let _ = e.print();
+            // clap would use 2 for mistakes, but that means "nothing found" here.
+            return ExitCode::from(if e.use_stderr() { FAILED } else { 0 });
+        }
+    };
+    set_up_log(&args);
+
+    match run(&args) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            error!("{}", output::add_hint(e.kind(), &e.to_string()));
+            ExitCode::from(FAILED)
+        }
     }
+}
 
-    // Parse command-line arguments
-    let args = KillPortArgs::parse();
+fn parse_args() -> Result<Args, clap::Error> {
+    let args = Args::try_parse()?;
+    if args.graceful && args.timeout.is_some_and(|timeout| timeout.is_zero()) {
+        // Windows can't ask a program to stop, but Docker can.
+        let message = if cfg!(windows) {
+            "with --graceful, the --timeout can't be 0, because containers need time to stop"
+        } else {
+            "with --graceful, the --timeout can't be 0, because programs need time to stop.\n\n  \
+             Use --signal SIGTERM --timeout 0 to ask them to stop, without waiting for it"
+        };
+        return Err(Args::command().error(ErrorKind::ArgumentConflict, message));
+    }
+    let mut ranges = args.ports.iter();
+    match ranges.find(|ports| ports.count() > cli::MAX_PORTS && !args.list) {
+        Some(ports) => Err(Args::command().error(
+            ErrorKind::ValueValidation,
+            format!(
+                "{ports} are too many ports to kill something on all of them. The limit is {}.\n\n  \
+                 Use --list to see what uses them",
+                cli::MAX_PORTS
+            ),
+        )),
+        None => Ok(args),
+    }
+}
 
-    // Set up logging environment
-    let log_level = args
-        .verbose
-        .log_level()
-        .map(|level| level.to_level_filter())
-        .unwrap_or(LevelFilter::Off);
-
+fn set_up_log(args: &Args) {
+    let level = match i16::from(args.verbose) - i16::from(args.quiet) {
+        ..=-2 => LevelFilter::Off,
+        -1 => LevelFilter::Error,
+        0 => LevelFilter::Warn,
+        1 => LevelFilter::Info,
+        2 => LevelFilter::Debug,
+        3.. => LevelFilter::Trace,
+    };
+    // The details from other crates include all that Docker says about the containers, even the
+    // passwords in their environment. Nobody expects that, so RUST_LOG has to ask for it.
     env_logger::builder()
-        .format(move |buf, record| {
-            if log_level <= LevelFilter::Info {
-                writeln!(buf, "{}", record.args())
+        .filter_level(level.min(LevelFilter::Info))
+        .filter_module("killport", level)
+        .format(move |buffer, record| {
+            let message = output::printable(&record.args().to_string());
+            if level <= LevelFilter::Info {
+                writeln!(buffer, "{message}")
             } else {
-                // Default format for lower levels
                 writeln!(
-                    buf,
-                    "[{}] {}: {}",
+                    buffer,
+                    "[{}] {}: {message}",
                     record.target(),
-                    record.level(),
-                    record.args()
+                    record.level()
                 )
             }
         })
-        .format_module_path(log_level == log::LevelFilter::Trace)
-        .format_target(log_level == log::LevelFilter::Trace)
-        .format_timestamp(Option::None)
-        .filter_level(log_level)
         .init();
+}
 
-    let (service_type_singular, _service_type_plural) = service_descriptors(args.mode);
+/// Does what the arguments say. Returns the exit code.
+fn run(args: &Args) -> io::Result<u8> {
+    let killport = Killport::new();
+    let ports = match args.ports.as_slice() {
+        [] => &[PortRange::ALL],
+        ports => ports,
+    };
 
-    // Create an instance of Killport
-    let killport = Killport::with_real_deps().unwrap_or_else(|e| {
-        error!("Failed to initialize: {}", e);
-        exit(1);
-    });
+    let entries: Vec<Entry> = if args.list {
+        let listeners = killport.find(ports.iter().copied(), args.mode)?;
+        listeners.into_iter().map(Entry::listed).collect()
+    } else {
+        let mut options = KillOptions::default();
+        options.method = if args.graceful {
+            Method::Graceful
+        } else {
+            Method::Signal(args.signal)
+        };
+        options.timeout = args.timeout;
+        options.dry_run = args.dry_run;
+        let results = killport.kill(ports.iter().copied(), args.mode, &options)?;
+        let entry = |result| Entry::with_result(result, args.dry_run);
+        results.into_iter().map(entry).collect()
+    };
 
-    // Attempt to kill processes listening on specified ports. A failing
-    // port must not prevent the remaining ports from being processed.
-    let mut any_not_found = false;
-    let mut any_error = false;
-
-    for port in args.ports {
-        match killport.kill_service_by_port(port, args.signal.clone(), args.mode, args.dry_run) {
-            Ok(killed_services) => {
-                if killed_services.is_empty() {
-                    println!("No {} found using port {}", service_type_singular, port);
-                    any_not_found = true;
-                } else {
-                    for (killable_type, name) in killed_services {
-                        let action = if args.dry_run {
-                            "Would kill"
-                        } else {
-                            "Successfully killed"
-                        };
-                        println!(
-                            "{} {} '{}' listening on port {}",
-                            action, killable_type, name, port
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                error!("Port {}: {}", port, err);
-                any_error = true;
-            }
+    let printed = if args.json {
+        output::print_json(&entries)
+    } else if args.list {
+        output::print_table(&entries, ports, args.mode)
+    } else {
+        output::print_text(&entries, ports, args.mode, args.signal)
+    };
+    if let Err(e) = printed {
+        // Nobody has to read all of it: "killport --list | head -5" is fine.
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            let message = format!("Can't print the results: {e}");
+            return Err(io::Error::new(e.kind(), message));
         }
     }
 
-    // Exit with the worst outcome across all ports:
-    // error (1) > nothing found (2, unless --no-fail) > success (0).
-    if any_error {
-        exit(1);
-    }
-    if any_not_found && !args.no_fail {
-        exit(2);
-    }
+    Ok(if entries.iter().any(Entry::is_failed) {
+        FAILED
+    } else if !args.no_fail && ports.iter().any(|ports| !output::is_used(*ports, &entries)) {
+        NOT_FOUND
+    } else {
+        0
+    })
 }

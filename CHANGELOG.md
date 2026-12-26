@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-26
+
+### Added
+- `--list` shows what uses your ports, or just some of them, without killing it
+- `--json` prints the results as JSON for scripts. It also works with `--list` and `--dry-run`
+- `--graceful` lets programs finish their work first. They get a `SIGTERM`, and only what is still running after a while gets a `SIGKILL`. On Windows, only containers can do that
+- `--timeout` sets how long killport waits until everything has stopped
+- A port can be written as `:3000`, as a range such as `3000-3010`, or as the name of a service such as `https` ([#7](https://github.com/jkfran/killport/issues/7))
+- A signal can be written as `TERM` or `15`, too
+- Releases have a file with the checksums of all downloads, `SHA256SUMS`
+
+### Changed
+- killport waits until everything it killed has stopped, so the port is free when it's done. If something still uses the port after 5 seconds, or if something else has taken it over, that's an error with exit code 1. It used to say "Successfully killed" right after sending the signal
+- If another program uses the same port as a container, with another address, killport kills both. It used to kill the container without mentioning the program. Colima and OrbStack also start a container if a program already has its port. If it isn't clear which of them really uses it, killport only kills the container, and tells you how to kill the program
+- The messages have the name and process ID of a program. On Linux, they used to have the whole command line, which can contain passwords. You can still see it with `-vv`
+- `-vv` only shows what killport itself does. It used to include everything that Docker says about your containers
+- Wrong options lead to exit code 1 instead of 2, because 2 means that nothing uses a port
+- With `--mode container`, it's an error with exit code 1 if Docker is there but can't be used, for example because you don't have the permission, and there is no Podman either. killport used to say that nothing was found
+- Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill. On Windows, which can't send them, they are an error. killport used to end the program there, no matter what the signal was, or whether it even exists
+- killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
+- Unless you use `--mode process`, killport doesn't kill what containers or virtual machines depend on, such as Docker Desktop, the port forwarders of Podman and WSL, the `ssh` that forwards all ports for Colima, or a virtual machine of VirtualBox. That includes a `docker-proxy` without a container, because Docker starts it a moment before the container. With Podman on a Mac, killport used to kill the program that connects all containers, and report a success
+- If systemd or launchd listens on a port for a service that starts when it's needed, such as SSH, killport tells you to stop the service. It used to send them the signal, which can end everything that a user runs or, as root, restart the computer. It's the same with `svchost`, which can run many services of Windows at once
+- On Windows, what killport ends gets the exit code 1, as with `taskkill /F`. It used to be 0, so whatever had started the program took that for a success
+- The downloads are about half as large
+- Building killport needs Rust 1.88 or newer (it was 1.86)
+
+### Fixed
+- If killport runs in a container that can use the Docker of its host, such as a CI job or a dev container, it leaves the containers of the host alone. It used to kill the one with the same port on the host, although that has nothing to do with the port in this container. If you want that, use `--mode container`. killport tells you if there is such a container
+- If killport runs in a container and can't kill its main process, or can't see a process of another user, it says so. It used to report a success, or that nothing was found
+- If killport runs as root in a container, it also kills the workers of servers such as nginx, which run as another user. It used to kill only their main process and report a success, although the workers still used the port
+- A program that uses several of the given ports is reported for each of them. `killport 3000 3001` used to kill it, but then said that nothing was found on the second port and exited with code 2
+- If a process of another user uses the port, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
+- If killport can't find out which ports are in use, that's an error. It used to say that nothing was found
+- If one process on a port can't be killed, the others still are
+- killport leaves a program alone if it has got the port from a program of another user, because that can be a trick to end it. It tells you about it instead
+- killport finishes its work if nothing reads its output anymore, as in `killport 3000 3001 3002 | head -1`. It used to end there, before it had killed everything
+- If Docker doesn't respond, killport stops looking for containers after 10 seconds, and continues with processes unless you use `--mode container`. It used to wait for two minutes, and that for each port
+- Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. If Docker isn't running, or you don't have the permission to use it, you don't need to set `DOCKER_HOST` for Podman. The containers of a pod share their ports, so killport tells you to stop those yourself
+- On Windows, killport leaves programs alone that only use a UDP port to send something to a server
+- On Windows, killport leaves a program alone if it only has the same process ID as the one that opened the port. Windows keeps a port open while another process still uses it, and gives the ID to a new program in the meantime. killport used to kill that one. Now it tells you which process can still use the port. That happens with the development server of Flask, for example
+- On Windows, administrators can kill services that run as another user. That used to fail with the error `0x5`, unless killport was started from PowerShell. If you aren't allowed to end a process, `--dry-run` already tells you to try again as Administrator
+- On Linux, killport finds programs whose main thread has ended while others continue
+- On macOS, killport finds programs whose name is long and contains letters such as `é` or `語`. It used to say that nothing was found if macOS had cut the name within such a letter
+- In Zsh, completion also works for options after a port
+- If root unpacks one of the downloads, the files belong to root. They used to belong to whoever has the user ID 1001, or 501 on a Mac
+
+### Library
+- The interface is new, because the old one had no way to tell what really happened. It has two main functions: `find` returns what uses some ports, and `kill` returns what happened to it. Your code has to change for that, even though this is a minor version. If it can't yet, `killport = "~2.0"` stays with the old one
+- To switch, replace `Killport::with_real_deps()` with `Killport::new()`, `find_target_killables` with `find`, and `kill_service_by_port` with `kill`. If you only want to kill some of the things that `find` returns, use `kill_listeners` instead of `Killable::kill`
+- It no longer brings the dependencies of the command line if you turn off the default features. Finding containers is a feature too, `containers`
+
+### Dependencies
+- Updated every direct dependency to its latest version, including bollard 0.22, libproc 0.15, nix 0.32 and windows-sys 0.101. Indirect ones are as new as the crates that use them allow
+- killport has 131 direct and indirect dependencies now, instead of 181
+
 ## [2.0.4] - 2026-12-25
 
 ### Fixed

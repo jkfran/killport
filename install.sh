@@ -2,7 +2,7 @@
 
 # Installs the latest killport release to ~/.local/bin:
 #
-#   curl -sL https://bit.ly/killport | sh
+#   curl -fsSL https://raw.githubusercontent.com/jkfran/killport/main/install.sh | sh
 #
 # Runs under plain `sh`, so no bash-only syntax.
 
@@ -30,6 +30,10 @@ detect_target() {
         Linux/s390x) echo "s390x-linux-gnu" ;;
         Darwin/arm64) echo "aarch64-apple-darwin" ;;
         Darwin/x86_64) echo "x86_64-apple-darwin" ;;
+        CYGWIN*/* | MINGW*/* | MSYS*/*)
+            fail "this script is for Linux and macOS, so get the version for Windows from \
+https://github.com/jkfran/killport/releases/latest"
+            ;;
         *) fail "no prebuilt killport for $os on $arch" ;;
     esac
 }

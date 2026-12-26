@@ -4,6 +4,9 @@ name: Release
 # version is already out. Nothing is built here: this ships the packages that CI
 # built and tested for the same commit.
 #
+# To merge a version without publishing it, write "Unreleased" instead of the date
+# in CHANGELOG.md.
+#
 # The GitHub release comes last, and appears with all its files at once. So a
 # version that has one is complete, and a run that failed can simply be re-run.
 
@@ -20,6 +23,10 @@ permissions:
 concurrency:
   group: release
 
+defaults:
+  run:
+    shell: bash # unlike the default, this one stops if a part of a pipeline fails
+
 jobs:
   check:
     name: Check for a new version
@@ -28,46 +35,52 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
-      released: ${{ steps.check.outputs.released }}
+      publish: ${{ steps.check.outputs.publish }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Exactly the commit CI validated, not whatever main moved to.
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Check whether the version in Cargo.toml is released
+      - name: Check whether the version in Cargo.toml has to be published
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          publish=false
+          if grep -qi "^## \[$version\].*unreleased" CHANGELOG.md; then
+            echo "::warning::v$version isn't published, because CHANGELOG.md says that it's unreleased"
           # Finds published releases only, not drafts.
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent; then
-            released=true
+          elif gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent; then
+            echo "v$version is already published"
+          elif ! grep -q "^## \[$version\] - [0-9]" CHANGELOG.md; then
+            echo "::error::v$version isn't published, because CHANGELOG.md has no heading for it, such as: ## [$version] - $(date -u +%F)"
+            exit 1
           else
-            released=false
+            publish=true
           fi
-          echo "v$version released: $released"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "released=$released" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
   release:
     name: Release v${{ needs.check.outputs.version }}
     needs: check
-    if: needs.check.outputs.released == 'false'
+    if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       actions: read # download the packages from the CI run
-      contents: write # create the release and its tag
+      contents: write # create the release
     env:
       VERSION: ${{ needs.check.outputs.version }}
       CI_RUN: ${{ github.event.workflow_run.id }}
-      COMMIT: ${{ github.event.workflow_run.head_sha }}
     steps:
-      - uses: actions/checkout@v7
+      # The key is for the tag. It stays on the runner until the job is done, so
+      # nothing in here may run code of the dependencies.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-          persist-credentials: false
+          ssh-key: ${{ secrets.AUTO_RELEASE_DEPLOY_KEY }}
 
       # Files go to $RUNNER_TEMP: `cargo publish` refuses to run with any extra
       # files in the checkout.
@@ -76,20 +89,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$CI_RUN" --pattern 'killport-*' --dir "$RUNNER_TEMP/packages"
-          ls -l "$RUNNER_TEMP"/packages/*/*.tar.gz
+          mkdir "$RUNNER_TEMP/files"
+          cd "$RUNNER_TEMP/files"
+          mv ../packages/*/killport-*.tar.gz .
+          sha256sum killport-*.tar.gz | tee SHA256SUMS
 
       - name: Extract the changelog entry
         run: |
-          entry() {
-            awk -v heading="## [$1]" '
-              index($0, "## [") == 1 { if (found) exit; found = (index($0, heading) == 1); next }
-              found
-            ' CHANGELOG.md
-          }
-          notes="$RUNNER_TEMP/notes.md"
-          entry "$VERSION" > "$notes"
-          [ -s "$notes" ] || entry Unreleased > "$notes"
-          cat "$notes"
+          awk -v heading="## [$VERSION]" '
+            index($0, "## [") == 1 { if (found) exit; found = (index($0, heading) == 1); next }
+            found
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      # GitHub doesn't let the token of a workflow tag a commit if main has other
+      # workflows by now. The key can do it. This comes first, because a version
+      # that is on crates.io can't be taken back.
+      - name: Tag the commit
+        run: |
+          if ! git push origin "HEAD:refs/tags/v$VERSION"; then
+            echo "::error::Can't push the tag v$VERSION. It may be left over from a release of another commit that failed. If this version is on crates.io, run the failed release of that commit again. If it isn't, delete the tag and run this again."
+            exit 1
+          fi
 
       # Without --no-verify this would compile every dependency, and their build
       # scripts could read the token. CI's Crate job has already done that part.
@@ -109,5 +130,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" "$RUNNER_TEMP"/packages/*/*.tar.gz \
-            --target "$COMMIT" --title "Release v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          cd "$RUNNER_TEMP/files"
+          gh release create "v$VERSION" killport-*.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Release v$VERSION" --notes-file ../notes.md

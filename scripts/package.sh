@@ -39,4 +39,6 @@ for completion in killport.bash _killport killport.fish; do
 done
 copy_generated killport.1 "$staging/man/"
 
-tar czvf "$staging.tar.gz" "$staging"
+# If root unpacks an archive, the files belong to the user IDs in there. On another computer,
+# those of this one could be anyone.
+tar --owner=root:0 --group=root:0 -czvf "$staging.tar.gz" "$staging"
