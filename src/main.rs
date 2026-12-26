@@ -90,7 +90,7 @@ fn set_up_log(args: &Args) {
 
 /// Does what the arguments say. Returns the exit code.
 fn run(args: &Args) -> io::Result<u8> {
-    let killport = Killport::new()?;
+    let killport = Killport::new();
     let ports = match args.ports.as_slice() {
         [] => &[PortRange::ALL],
         ports => ports,
@@ -116,13 +116,14 @@ fn run(args: &Args) -> io::Result<u8> {
         results.into_iter().map(Entry::done).collect()
     };
 
-    if args.json {
-        output::print_json(&entries)?;
+    let printed = if args.json {
+        output::print_json(&entries)
     } else if args.list {
-        output::print_table(&entries, ports, args.mode);
+        output::print_table(&entries, ports, args.mode)
     } else {
-        output::print_text(&entries, ports, args.mode, args.signal);
-    }
+        output::print_text(&entries, ports, args.mode, args.signal)
+    };
+    printed.map_err(|e| io::Error::new(e.kind(), format!("Can't print the results: {e}")))?;
 
     Ok(if entries.iter().any(Entry::is_failed) {
         FAILED

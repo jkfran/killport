@@ -9,12 +9,13 @@ use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind, TcpSIState};
 use libproc::libproc::proc_pid::{listpidinfo, pidinfo};
 use libproc::processes::{ProcFilter, pids_by_type};
 use nix::libc::{CTL_KERN, KERN_PROCARGS2, SZOMB, c_int, sysctl, sysctlnametomib};
+use nix::unistd::Uid;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char};
 use std::io::Result;
 use std::ptr::null_mut;
 
-pub(super) use super::unix::signal;
+pub(super) use super::unix::{is_supported, signal};
 
 /// Finds the sockets that listen on the wanted ports.
 pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket>> {
@@ -38,6 +39,11 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         }
     }
     search.finish(|| Ok(list_sockets(is_wanted)))
+}
+
+/// Whether this user can see which sockets the processes of all others have.
+pub(super) fn can_see_all_processes() -> bool {
+    Uid::effective().is_root()
 }
 
 /// Lists the sockets that listen on the wanted ports, no matter who they belong to.

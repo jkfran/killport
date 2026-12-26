@@ -4,7 +4,7 @@ use crate::system::{
     Container, Owner, Process, Protocol, PublishedContainer, Role, Socket, System,
 };
 use crate::{Mode, PortRange};
-use log::{debug, warn};
+use log::{debug, info, warn};
 use std::fmt;
 use std::io::{ErrorKind, Result};
 
@@ -107,7 +107,7 @@ pub(crate) struct Search<'a, S> {
     pub mode: Mode,
     /// Whether there is a container runtime that can't be used. It can take a few seconds to
     /// find that out, so it only gets one chance.
-    is_runtime_broken: bool,
+    pub is_runtime_broken: bool,
 }
 
 impl<'a, S: System> Search<'a, S> {
@@ -122,8 +122,8 @@ impl<'a, S: System> Search<'a, S> {
 
     /// Finds out what uses the ports right now.
     pub fn look(&mut self) -> Result<Found> {
-        // The sockets come first. If a container starts in between, its forwarder is missing
-        // then, instead of looking like a leftover.
+        // The sockets come first. If a container starts in between, only its forwarder is
+        // missing then. The other way round, only the container would be.
         let sockets = match self.system.find_sockets(&|port| self.is_wanted(port)) {
             // They aren't essential for containers.
             Err(e) if self.mode == Mode::Container => {
@@ -132,8 +132,23 @@ impl<'a, S: System> Search<'a, S> {
             }
             sockets => sockets?,
         };
-        let containers = self.list_containers()?;
+        let mut containers = self.list_containers()?;
+        if self.mode == Mode::Auto {
+            containers.retain(|published| !self.is_ignored(published));
+        }
         Ok(self.sort_out(sockets, &containers))
+    }
+
+    /// Whether a container only uses ports of another computer. If killport runs in a
+    /// container, for example in a CI job, those can belong to anyone who uses the host.
+    fn is_ignored(&self, published: &PublishedContainer) -> bool {
+        if published.is_elsewhere && published.ports.iter().any(|p| self.is_wanted(p.port)) {
+            info!(
+                "Container '{}' uses the port on the host, but not in this container",
+                published.container.name
+            );
+        }
+        published.is_elsewhere
     }
 
     fn is_wanted(&self, port: u16) -> bool {
@@ -163,7 +178,10 @@ impl<'a, S: System> Search<'a, S> {
     /// Decides what is a listener of its own, and what may be killed.
     fn sort_out(&self, sockets: Vec<Socket>, containers: &[PublishedContainer]) -> Found {
         let mut listeners = vec![];
-        for PublishedContainer { container, ports } in containers {
+        for PublishedContainer {
+            container, ports, ..
+        } in containers
+        {
             for port in ports.iter().filter(|port| self.is_wanted(port.port)) {
                 // Only containers that share a network, like those in a Podman pod, can
                 // publish the same port of the same address.
@@ -212,23 +230,23 @@ impl<'a, S: System> Search<'a, S> {
 
     /// Returns the reason not to kill something, if there is one.
     fn refusal_for(&self, owner: &Owner) -> Option<Refusal> {
-        let role = match owner {
-            Owner::Process(process) => process.role(),
+        match owner {
             Owner::Hidden {
                 needs_permission: true,
                 ..
-            } => return Some(Refusal::NoPermission),
-            Owner::Hidden { .. } => return Some(Refusal::Unknown),
-        };
-        let is_needed = match role {
-            Role::Program => false,
-            Role::System => return Some(Refusal::System),
-            // The container that uses the port can belong to another container runtime.
-            Role::ContainerRuntime => true,
-            // It's a leftover if its container isn't there.
-            Role::DockerProxy => self.is_runtime_broken,
-        };
-        (is_needed && self.mode != Mode::Process).then_some(Refusal::ContainerRuntime)
+            } => Some(Refusal::NoPermission),
+            Owner::Hidden { .. } => Some(Refusal::Unknown),
+            Owner::Process(process) => match process.role() {
+                Role::Program => None,
+                Role::System => Some(Refusal::System),
+                // Even if there is no container for this port, it doesn't have to be a
+                // leftover. The container can belong to another container runtime, and
+                // Docker opens the port a moment before it lists a new container.
+                Role::ContainerRuntime => {
+                    (self.mode != Mode::Process).then_some(Refusal::ContainerRuntime)
+                }
+            },
+        }
     }
 }
 
@@ -240,13 +258,16 @@ impl<'a, S: System> Search<'a, S> {
 fn is_forwarder(socket: &Socket, sockets: &[Socket], containers: &[PublishedContainer]) -> bool {
     let doubt = |socket: &Socket| match &socket.owner {
         Owner::Process(process) => match process.role() {
-            Role::ContainerRuntime | Role::DockerProxy => 0,
+            Role::ContainerRuntime => 0,
             Role::Program | Role::System => 2,
         },
         Owner::Hidden { .. } => 1,
     };
     let endpoint = (socket.port, socket.protocol);
-    let mut published = containers.iter().flat_map(|container| &container.ports);
+    let here = containers
+        .iter()
+        .filter(|published| !published.is_elsewhere);
+    let mut published = here.flat_map(|published| &published.ports);
     published.any(|port| (port.port, port.protocol) == endpoint)
         && sockets
             .iter()
@@ -406,20 +427,38 @@ mod tests {
         let systemd = "22/tcp: process 'systemd' (PID 1) (System)";
         let backend = "80/tcp: process 'com.docker.backend' (PID 5)";
         let proxy = "81/tcp: process 'docker-proxy' (PID 6)";
-        let protected = |process| format!("{process} (ContainerRuntime)");
         assert_eq!(
             find(&computer, Mode::Auto),
-            [systemd, &protected(backend), proxy]
+            [
+                systemd,
+                &format!("{backend} (ContainerRuntime)"),
+                &format!("{proxy} (ContainerRuntime)"),
+            ]
         );
         assert_eq!(find(&computer, Mode::Process), [systemd, backend, proxy]);
+    }
 
-        // It isn't known whether the docker-proxy is a leftover.
-        computer.change(|now| now.break_docker(ErrorKind::TimedOut));
+    #[test]
+    fn containers_of_the_host_are_left_alone() {
+        // killport runs in a container, which has its own server on one of the ports.
+        let computer = Computer::new(|now| {
+            now.publish_elsewhere("shop", [tcp(80)]);
+            now.publish_elsewhere("blog", [tcp(8080)]);
+            now.publish("sidecar", [tcp(9090)]);
+            now.start(42, "nginx", [tcp(80)]);
+        });
+        let nginx = "80/tcp: process 'nginx' (PID 42)";
+        let sidecar = "9090/tcp: container 'sidecar'";
+        assert_eq!(find(&computer, Mode::Auto), [nginx, sidecar]);
+        assert_eq!(find(&computer, Mode::Process), [nginx]);
         assert_eq!(
-            find(&computer, Mode::Auto),
-            [systemd, &protected(backend), &protected(proxy)]
+            find(&computer, Mode::Container),
+            [
+                "80/tcp: container 'shop'",
+                "8080/tcp: container 'blog'",
+                sidecar
+            ]
         );
-        assert_eq!(find(&computer, Mode::Process), [systemd, backend, proxy]);
     }
 
     #[test]

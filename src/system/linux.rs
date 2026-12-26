@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Error, Result};
 
-pub(super) use super::unix::signal;
+pub(super) use super::unix::{is_supported, signal};
 
 /// The states of sockets in `/proc/net`.
 const ESTABLISHED: u8 = 0x01;
@@ -108,6 +108,19 @@ fn socket_ids(pid: u32) -> impl Iterator<Item = u64> {
         let id = link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
         id.parse().ok()
     })
+}
+
+/// Whether this user can see which sockets the processes of all others have.
+///
+/// In a container, not even root can, unless the container has this capability.
+pub(super) fn can_see_all_processes() -> bool {
+    const CAP_SYS_PTRACE: u32 = 19;
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    mask.is_some_and(|mask| mask & (1 << CAP_SYS_PTRACE) != 0)
 }
 
 /// Returns details about a process, or `None` if it's gone.

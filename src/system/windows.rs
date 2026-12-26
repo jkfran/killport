@@ -1,11 +1,11 @@
 //! Finds sockets in the tables of the IP Helper, which also say who they belong to.
 
-use super::{Owner, Process, Protocol, Role, Socket, role_of_program};
+use super::{Owner, Process, Protocol, Role, Socket, not_supported, role_of_program};
 use crate::Signal;
 use log::info;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, Result};
 use std::mem::offset_of;
 use std::ptr::null_mut;
 use windows_sys::Wdk::System::Threading::{
@@ -291,14 +291,16 @@ pub(super) fn is_running(process: &Process) -> bool {
     }
 }
 
-/// Ends a process. Windows has no signals, so there is nothing else that it can do for them.
-/// It's fine if the process is already gone.
+/// Whether there is a replacement for the signal. Windows has no signals, but it can end a
+/// process.
+pub(super) fn is_supported(signal: Signal) -> bool {
+    signal.ends_program()
+}
+
+/// Ends a process. It's fine if the process is already gone.
 pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
-    if !signal.ends_program() {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            format!("Windows can't send {signal} to a process"),
-        ));
+    if !is_supported(signal) {
+        return Err(not_supported(signal));
     }
 
     info!("Ending '{}' (PID {})", process.name, process.pid);
@@ -362,6 +364,7 @@ pub(crate) fn command_line(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use std::process::{Child, Command, Stdio};
     use std::thread::sleep;
     use std::time::Duration;

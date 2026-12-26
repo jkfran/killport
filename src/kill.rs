@@ -36,8 +36,10 @@ pub struct KillOptions {
     /// What to do.
     pub method: Method,
     /// How long to wait until everything has stopped. The default is 5 seconds, or 1 second
-    /// for signals that aren't meant to end a program. With 0, killport doesn't check
-    /// whether the signal had an effect.
+    /// for signals that aren't meant to end a program.
+    ///
+    /// With 0, killport only sends the signal. It doesn't check whether that had an effect,
+    /// unless the method is [`Method::Graceful`].
     pub timeout: Option<Duration>,
 }
 
@@ -94,7 +96,8 @@ pub struct KillResult {
 pub enum Outcome {
     /// It's gone.
     Killed,
-    /// It has closed the port, but it's still running.
+    /// It has closed the port, but it's still running. If it's a [`Service::Hidden`], the
+    /// system doesn't tell whether it is.
     StoppedListening,
     /// It got the signal, but it's still running. That's fine, because the signal isn't one
     /// that is meant to end a program, or because the timeout is 0.
@@ -121,8 +124,8 @@ pub enum KillError {
         /// How long ago that was.
         waited: Duration,
     },
-    /// It has only started to use the port after the signal was sent. Maybe something starts
-    /// it again whenever it ends.
+    /// It didn't get a signal, because it only showed up afterwards. Maybe something starts it
+    /// again whenever it ends.
     InUseAgain,
 }
 
@@ -136,7 +139,7 @@ impl fmt::Display for KillError {
                 "it's still running {} after it got a {signal}",
                 Seconds(*waited)
             ),
-            KillError::InUseAgain => write!(f, "it uses the port now"),
+            KillError::InUseAgain => f.write_str("it uses the port now"),
         }
     }
 }
@@ -180,7 +183,6 @@ pub(crate) fn kill<S: System>(
         return results;
     }
 
-    search.ports = found.listeners.iter().map(|l| l.port.into()).collect();
     let now = match look_again(search, found) {
         Ok(now) => now.listeners,
         Err(e) => {
@@ -189,11 +191,22 @@ pub(crate) fn kill<S: System>(
         }
     };
 
-    // Something that killport didn't touch can be gone, too.
     for KillResult { listener, result } in &mut results {
-        let is_gone = !now.iter().any(|other| other.is_same(listener));
-        if matches!(result, Err(KillError::Refused(_))) && is_gone {
-            *result = Ok(Outcome::Killed);
+        let is_there = now.iter().any(|other| other.is_same(listener));
+        if is_there && *result == Ok(Outcome::StoppedListening) {
+            *result = Err(KillError::InUseAgain);
+        }
+        // It can have left on its own, for example because the main process of a server did.
+        if !is_there && result.is_err() {
+            *result = match &listener.service {
+                Service::Process(process) if !search.system.is_process_running(process) => {
+                    Ok(Outcome::Killed)
+                }
+                Service::Process(_) | Service::Hidden { .. } => Ok(Outcome::StoppedListening),
+                // It isn't there because killport can't look for containers anymore.
+                Service::Container(_) if search.is_runtime_broken => continue,
+                Service::Container(_) => Ok(Outcome::Killed),
+            };
         }
     }
     // Something else can have taken over a port.
@@ -273,7 +286,7 @@ pub(crate) fn kill_listeners<S: System>(
             send(system, &mut targets, None);
             wait(system, &mut targets, waited);
             send(system, &mut targets, Some(Signal::KILL));
-            waited = DEFAULT_TIMEOUT;
+            waited = waited.max(DEFAULT_TIMEOUT);
             wait(system, &mut targets, waited);
             Signal::KILL
         }
@@ -607,17 +620,21 @@ mod tests {
 
     #[test]
     fn graceful_can_fail_too() {
-        let computer = Computer::new(|now| {
-            now.start(42, "stuck", [tcp(3000)]);
-            now.react(42, |_, _| {});
-        });
-        let mut options = graceful();
-        options.timeout = Some(Duration::from_secs(1));
-        assert_eq!(
-            kill_all(&computer, Mode::Auto, &options),
-            ["3000 process 'stuck' (PID 42): StillRunning { signal: SIGKILL, waited: 5s }"]
-        );
-        assert_eq!(computer.clock(), 6000);
+        // The SIGKILL gets as much time as the other signal, but at least 5 seconds.
+        for (timeout, waited) in [(0, 5), (1, 5), (10, 10)] {
+            let computer = Computer::new(|now| {
+                now.start(42, "stuck", [tcp(3000)]);
+                now.react(42, |_, _| {});
+            });
+            let mut options = graceful();
+            options.timeout = Some(Duration::from_secs(timeout));
+            let expected = format!("StillRunning {{ signal: SIGKILL, waited: {waited}s }}");
+            assert_eq!(
+                kill_all(&computer, Mode::Auto, &options),
+                [format!("3000 process 'stuck' (PID 42): {expected}")]
+            );
+            assert_eq!(computer.clock(), u128::from(timeout + waited) * 1000);
+        }
     }
 
     #[test]
@@ -702,18 +719,69 @@ mod tests {
     }
 
     #[test]
-    fn new_programs_on_other_ports_do_not_matter() {
+    fn all_ports_have_to_be_free_at_the_end() {
         let computer = Computer::new(|now| {
             now.start(42, "node", [tcp(3000)]);
             now.react(42, |now, _| {
                 now.end(42);
-                now.start(43, "other", [tcp(3001)]);
+                // Many development servers take the next port if theirs is in use.
+                now.start(43, "node", [tcp(3001)]);
+                now.start(44, "other", [tcp(4000)]);
             });
         });
+        let ports = vec![(3000..=3010).into()];
+        let mut search = Search::new(&computer, ports, Mode::Auto);
+        let found = search.look().unwrap();
         assert_eq!(
-            kill_all(&computer, Mode::Auto, &KillOptions::default()),
-            ["3000 process 'node' (PID 42): Killed"]
+            describe(&kill(&mut search, &found, &KillOptions::default())),
+            [
+                "3000 process 'node' (PID 42): Killed",
+                "3001 process 'node' (PID 43): InUseAgain",
+            ]
         );
+    }
+
+    #[test]
+    fn programs_can_look_like_forwarders() {
+        // As long as the container is running, this could be a runtime that killport doesn't
+        // know yet.
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.start(42, "node", [tcp(8080)]);
+        });
+        let options = KillOptions::default();
+        assert_eq!(
+            kill_all(&computer, Mode::Auto, &options),
+            [
+                "8080 container 'web': Killed",
+                "8080 process 'node' (PID 42): InUseAgain",
+            ]
+        );
+        assert_eq!(computer.clock(), 5000);
+        assert_eq!(
+            kill_all(&computer, Mode::Auto, &options),
+            ["8080 process 'node' (PID 42): Killed"]
+        );
+    }
+
+    #[test]
+    fn programs_in_another_network_are_no_forwarders() {
+        // killport runs in a container, which has its own server on the same port.
+        let computer = Computer::new(|now| {
+            now.publish_elsewhere("shop", [tcp(80)]);
+            now.start(42, "nginx", [tcp(80)]);
+        });
+        let options = KillOptions::default();
+        assert_eq!(
+            kill_all(&computer, Mode::Container, &options),
+            ["80 container 'shop': Killed"]
+        );
+        assert_eq!(
+            kill_all(&computer, Mode::Auto, &options),
+            ["80 process 'nginx' (PID 42): Killed"]
+        );
+        // There was nothing to wait for.
+        assert_eq!(computer.clock(), 0);
     }
 
     #[test]
@@ -794,8 +862,8 @@ mod tests {
             kill_all(&computer(true), Mode::Auto, &KillOptions::default()),
             [
                 "80 process 'worker' (PID 42): Killed",
-                "80 a process of user 'root': Killed",
-                "443 a process of user 'root': Killed",
+                "80 a process of user 'root': StoppedListening",
+                "443 a process of user 'root': StoppedListening",
             ]
         );
         let stays = computer(false);
@@ -808,6 +876,94 @@ mod tests {
             ]
         );
         assert_eq!(stays.clock(), 0);
+    }
+
+    #[test]
+    fn everything_can_leave_on_its_own() {
+        let computer = Computer::new(|now| {
+            now.start(1, "main", [tcp(80)]);
+            // They never get a signal, or don't react to it.
+            now.start(2, "systemd", [tcp(80)]);
+            now.start(3, "limactl", [tcp(80)]);
+            now.start(4, "protected", [tcp(80)]);
+            now.start(5, "slow", [tcp(80)]);
+            now.publish("app", [tcp(8080)]);
+            now.publish("db", [tcp(8080)]);
+            now.react(5, |_, _| {});
+            now.react(1, |now, _| {
+                now.end(1);
+                // This is after killport has stopped waiting for the slow one, but it still
+                // waits for the socket.
+                now.hide("me", tcp(80));
+                now.later(5500, |now| {
+                    now.close(80);
+                    for pid in [2, 4, 5] {
+                        now.end(pid);
+                    }
+                    now.end("app");
+                    now.end("db");
+                });
+            });
+        });
+        assert_eq!(
+            kill_all(&computer, Mode::Auto, &KillOptions::default()),
+            [
+                "80 process 'main' (PID 1): Killed",
+                "80 process 'systemd' (PID 2): Killed",
+                "80 process 'limactl' (PID 3): StoppedListening",
+                "80 process 'protected' (PID 4): Killed",
+                "80 process 'slow' (PID 5): Killed",
+                "8080 container 'app': Killed",
+                "8080 container 'db': Killed",
+            ]
+        );
+    }
+
+    #[test]
+    fn containers_are_not_gone_if_docker_is() {
+        let computer = Computer::new(|now| {
+            now.start(42, "node", [tcp(3000)]);
+            // killport refuses to kill these, because they share a network.
+            now.publish("app", [tcp(8080)]);
+            now.publish("db", [tcp(8080)]);
+            now.react(42, |now, _| {
+                now.end(42);
+                now.break_docker(ErrorKind::TimedOut);
+            });
+        });
+        assert_eq!(
+            kill_all(&computer, Mode::Auto, &KillOptions::default()),
+            [
+                "3000 process 'node' (PID 42): Killed",
+                "8080 container 'app': Refused(SharedNetwork)",
+                "8080 container 'db': Refused(SharedNetwork)",
+            ]
+        );
+    }
+
+    #[test]
+    fn ports_can_be_opened_again() {
+        let computer = Computer::new(|now| {
+            now.start(42, "node", [tcp(3000)]);
+            now.react(42, |now, _| now.close(3000));
+            // killport waits for this one for a while.
+            now.publish("web", [tcp(8080)]);
+            now.start(7, "limactl", [tcp(8080)]);
+            now.react("web", |now, _| {
+                now.end("web");
+                now.later(6000, |now| {
+                    now.listen(42, tcp(3000));
+                    now.close(8080);
+                });
+            });
+        });
+        assert_eq!(
+            kill_all(&computer, Mode::Auto, &with_signal(Signal::TERM)),
+            [
+                "3000 process 'node' (PID 42): InUseAgain",
+                "8080 container 'web': Killed",
+            ]
+        );
     }
 
     #[test]

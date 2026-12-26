@@ -256,13 +256,112 @@ fn containers_can_share_a_network() {
     podman(&["pod", "rm", "--force", &pod]);
     for name in [app, db] {
         let line = format!(
-            "Port {port}: In use by container '{name}', or by another container that shares its \
-             network. killport can't tell which one it is, so stop them yourself\n"
+            "Port {port}: In use by container '{name}', or by another one of its pod. killport \
+             can't tell which one it is, so stop the pod instead, for example with 'podman pod \
+             stop'\n"
         );
         assert!(output.stderr.contains(&line), "{output:?}");
     }
     assert_eq!((output.code, output.stdout), (Some(1), String::new()));
     assert_eq!(states, ["true\n", "true\n"]);
+}
+
+/// These run killport itself in a container. Other builds of it need a C library that the image
+/// doesn't have.
+#[cfg(target_env = "musl")]
+mod inside {
+    use super::*;
+
+    const KILLPORT: &str = concat!(env!("CARGO_BIN_EXE_killport"), ":/killport:ro");
+
+    /// Runs a shell script in a new container that can use the Docker of its host. That's
+    /// usual for the jobs of CI services, and for dev containers.
+    fn run_in_container(options: &[&str], script: &str) -> Output {
+        let host = std::env::var("DOCKER_HOST").unwrap_or_default();
+        let socket = host
+            .strip_prefix("unix://")
+            .unwrap_or("/var/run/docker.sock");
+        let socket = format!("{socket}:/var/run/docker.sock");
+        let start = ["run", "--rm", "--volume", KILLPORT, "--volume", &socket];
+        // Podman doesn't pass on the exit code.
+        let script = format!("{script}; echo $?");
+        let end = [IMAGE, "sh", "-c", &script];
+        let mut output = run("docker", &[&start, options, &end].concat());
+        let last_line = output.stdout.trim_end().rfind('\n').map_or(0, |i| i + 1);
+        output.code = output.stdout.split_off(last_line).trim().parse().ok();
+        output
+    }
+
+    /// Returns a script that starts a server with this command, and waits for it.
+    fn serve(command: &str, port: u16) -> String {
+        let is_listening = format!("/killport --mode process --list {port} > /dev/null 2>&1");
+        format!("{command} & until {is_listening}; do sleep 0.1; done")
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn containers_of_the_host_are_left_alone() {
+        let port = free_port();
+        let publish = format!("{port}:80");
+        let container = Container::start(port, &["--publish", &publish]).wait_for(port);
+        let service = container.service();
+
+        // On the network of killport, nothing uses this port.
+        let nothing = format!("No service found using port {port}\n");
+        run_in_container(&[], &format!("/killport {port}")).assert(2, &nothing, "");
+
+        // Now there is a server, and it has nothing to do with the container.
+        let script = serve(&format!("nc -l -p {port}"), port);
+        let output = run_in_container(&[], &format!("{script}; /killport {port}"));
+        let start = "Successfully killed process 'busybox' (PID ";
+        assert!(output.stdout.starts_with(start), "{output:?}");
+        assert_eq!(output.stdout.lines().count(), 1, "{output:?}");
+        assert_eq!((output.code, output.stderr.as_str()), (Some(0), ""));
+
+        // It's the right port if killport uses the network of the host. Rootless Podman doesn't
+        // tell that.
+        if !run("docker", &["version"]).stdout.contains("Podman") {
+            let script = format!("/killport {port} --dry-run");
+            let expected = format!("Would kill {service} listening on port {port}\n");
+            run_in_container(&["--network", "host"], &script).assert(0, &expected, "");
+        }
+
+        assert!(container.is_running());
+        let expected = format!("Successfully killed {service} listening on port {port}\n");
+        let script = format!("/killport {port} --mode container");
+        run_in_container(&[], &script).assert(0, &expected, "");
+        assert!(!container.is_running());
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn the_main_process_can_not_be_killed() {
+        let port = free_port();
+        let publish = format!("{port}:80");
+        let options = ["--publish", &publish, "--volume", KILLPORT];
+        let container = Container::start(port, &options).wait_for(port);
+        let output = run("docker", &["exec", &container.name, "/killport", "80"]);
+        let expected = "Port 80: Failed to kill process 'nginx' (PID 1): it's the main process of \
+                        a container, so it can only be killed from outside\n";
+        output.assert(1, "", expected);
+        assert!(container.is_running());
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn root_does_not_see_everything() {
+        let script = serve("su nobody -s /bin/sh -c 'nc -l -p 5000'", 5000);
+        let script = format!("{script}; /killport 5000");
+        let expected = "Port 5000: In use by a process of user 'nobody'. In a container, root can \
+                        only see it with the capability SYS_PTRACE\n";
+        run_in_container(&[], &script).assert(1, "", expected);
+
+        // The advice has to be right.
+        let output = run_in_container(&["--cap-add", "SYS_PTRACE"], &script);
+        let start = "Successfully killed process 'busybox' (PID ";
+        assert!(output.stdout.starts_with(start), "{output:?}");
+        assert_eq!((output.code, output.stderr.as_str()), (Some(0), ""));
+    }
 }
 
 #[cfg(unix)]

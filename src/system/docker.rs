@@ -2,17 +2,21 @@
 
 use super::{Container, Protocol, PublishedContainer, PublishedPort};
 use crate::Signal;
-use bollard::Docker as Client;
+use bollard::Docker;
 use bollard::errors::Error as DockerError;
-use bollard::models::{ContainerSummary, PortSummary, PortSummaryTypeEnum};
+use bollard::models::{
+    ContainerInspectResponse, ContainerSummary, PortSummary, PortSummaryTypeEnum,
+};
 use bollard::query_parameters::{
     InspectContainerOptions, KillContainerOptions, ListContainersOptions,
 };
 use log::{debug, info};
 use std::io::{Error, ErrorKind, Result};
 use std::iter::successors;
+use std::net::{IpAddr, UdpSocket};
+use std::path::Path;
 use std::time::Duration;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Builder;
 use tokio::time::timeout;
 
 /// How long Docker gets to answer. It normally takes milliseconds.
@@ -22,100 +26,87 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// has stopped.
 const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) struct Docker {
-    runtime: Runtime,
+/// Lists the containers that are running. There are none if Docker isn't running.
+pub(super) fn list() -> Result<Vec<PublishedContainer>> {
+    // Docker could look for a port by itself, but Podman can't.
+    let list = ask(RESPONSE_TIMEOUT, async |docker| {
+        docker.list_containers(None::<ListContainersOptions>).await
+    });
+    match list {
+        Ok(list) => {
+            let is_in_container = is_in_container();
+            let describe = |summary| published_container(summary, is_in_container);
+            Ok(list.into_iter().filter_map(describe).collect())
+        }
+        Err(e) if is_not_running(&e) => {
+            debug!("There is no container runtime: {e}");
+            Ok(vec![])
+        }
+        Err(e) => Err(e),
+    }
 }
 
-impl Docker {
-    pub fn new() -> Result<Self> {
-        let runtime = Builder::new_current_thread().enable_all().build()?;
-        Ok(Self { runtime })
-    }
-
-    /// Lists the containers that are running. There are none if Docker isn't running.
-    pub fn list(&self) -> Result<Vec<PublishedContainer>> {
-        // Docker could look for a port by itself, but Podman can't.
-        let list = self.ask(RESPONSE_TIMEOUT, async |docker| {
-            docker.list_containers(None::<ListContainersOptions>).await
-        });
-        match list {
-            Ok(list) => Ok(list.into_iter().filter_map(published_container).collect()),
-            Err(e) if is_not_running(&e) => {
-                debug!("There is no container runtime: {e}");
-                Ok(vec![])
+/// Sends `signal` to a container, or else the one that the container is set up to stop with.
+/// It's fine if the container is already gone.
+pub(super) fn signal(container: &Container, signal: Option<Signal>) -> Result<()> {
+    let result = ask(KILL_TIMEOUT, async |docker| {
+        let signal = match signal {
+            Some(signal) => signal.to_string(),
+            None => {
+                let details = inspect(&docker, container).await?;
+                let signal = details.config.and_then(|config| config.stop_signal);
+                signal
+                    .filter(|signal| !signal.is_empty())
+                    .unwrap_or_else(|| Signal::TERM.to_string())
             }
-            Err(e) => Err(e),
-        }
+        };
+        info!("Sending {signal} to container '{}'", container.name);
+        let options = KillContainerOptions { signal };
+        docker.kill_container(&container.id, Some(options)).await
+    });
+    match result {
+        // It's an error for Docker if the container has already stopped.
+        Err(_) if is_running(container).is_ok_and(|is_running| !is_running) => Ok(()),
+        result => result,
     }
+}
 
-    /// Sends `signal` to a container, or else the one that the container is set up to stop
-    /// with. It's fine if the container is already gone.
-    pub fn signal(&self, container: &Container, signal: Option<Signal>) -> Result<()> {
-        let result = self.ask(KILL_TIMEOUT, async |docker| {
-            let signal = match signal {
-                Some(signal) => signal.to_string(),
-                None => {
-                    let details = inspect(&docker, container).await?;
-                    let signal = details.config.and_then(|config| config.stop_signal);
-                    signal
-                        .filter(|signal| !signal.is_empty())
-                        .unwrap_or_else(|| Signal::TERM.to_string())
-                }
-            };
-            info!("Sending {signal} to container '{}'", container.name);
-            let options = KillContainerOptions { signal };
-            docker.kill_container(&container.id, Some(options)).await
-        });
-        match result {
-            // It's an error for Docker if the container has already stopped.
-            Err(_)
-                if self
-                    .is_running(container)
-                    .is_ok_and(|is_running| !is_running) =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
-    }
-
-    /// Whether the container is still running.
-    pub fn is_running(&self, container: &Container) -> Result<bool> {
-        let details = self.ask(RESPONSE_TIMEOUT, async |docker| {
-            inspect(&docker, container).await
-        });
-        match details {
-            Ok(details) => Ok(details.state.and_then(|state| state.running) == Some(true)),
+/// Whether the container is still running.
+pub(super) fn is_running(container: &Container) -> Result<bool> {
+    ask(RESPONSE_TIMEOUT, async |docker| {
+        match inspect(&docker, container).await {
             // Containers can be set up to be removed when they stop.
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+            Err(DockerError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(false),
+            details => Ok(details?.state.and_then(|state| state.running) == Some(true)),
         }
-    }
-
-    /// Sends a request to Docker, but doesn't wait for the answer forever.
-    fn ask<T>(
-        &self,
-        limit: Duration,
-        request: impl AsyncFnOnce(Client) -> std::result::Result<T, DockerError>,
-    ) -> Result<T> {
-        self.runtime.block_on(async {
-            match timeout(limit, async { request(connect().await?).await }).await {
-                Ok(result) => result.map_err(to_io_error),
-                Err(_) => Err(Error::new(
-                    ErrorKind::TimedOut,
-                    format!("Docker didn't respond within {} seconds", limit.as_secs()),
-                )),
-            }
-        })
-    }
+    })
 }
 
 async fn inspect(
-    docker: &Client,
+    docker: &Docker,
     container: &Container,
-) -> std::result::Result<bollard::models::ContainerInspectResponse, DockerError> {
+) -> std::result::Result<ContainerInspectResponse, DockerError> {
     let options = None::<InspectContainerOptions>;
     docker.inspect_container(&container.id, options).await
+}
+
+/// Sends a request to Docker, but doesn't wait for the answer forever.
+fn ask<T>(
+    limit: Duration,
+    request: impl AsyncFnOnce(Docker) -> std::result::Result<T, DockerError>,
+) -> Result<T> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        match timeout(limit, async { request(connect().await?).await }).await {
+            Ok(result) => result.map_err(to_io_error),
+            Err(_) => Err(Error::new(
+                ErrorKind::TimedOut,
+                format!("Docker didn't respond within {} seconds", limit.as_secs()),
+            )),
+        }
+    })
 }
 
 /// Connects to the Docker that the `docker` command uses: the one `DOCKER_HOST` points to,
@@ -123,8 +114,8 @@ async fn inspect(
 ///
 /// Either can also be on another computer. Those are ignored, because their containers have
 /// nothing to do with the ports of this one.
-async fn connect() -> std::result::Result<Client, DockerError> {
-    let docker = Client::connect_with_local_defaults();
+async fn connect() -> std::result::Result<Docker, DockerError> {
+    let docker = Docker::connect_with_local_defaults();
     if std::env::var_os("DOCKER_HOST").is_some_and(|host| !host.is_empty()) {
         return docker;
     }
@@ -136,11 +127,14 @@ async fn connect() -> std::result::Result<Client, DockerError> {
             return Ok(docker);
         }
     }
-    Client::connect_with_socket_defaults()
+    Docker::connect_with_socket_defaults()
 }
 
 /// Picks what killport needs from the description of a container.
-fn published_container(summary: ContainerSummary) -> Option<PublishedContainer> {
+fn published_container(
+    summary: ContainerSummary,
+    is_in_container: bool,
+) -> Option<PublishedContainer> {
     let id = summary.id?;
     // Links from other containers are listed as names too: "/web/db".
     let names = summary.names.into_iter().flatten();
@@ -149,10 +143,34 @@ fn published_container(summary: ContainerSummary) -> Option<PublishedContainer> 
         .find(|name| !name.contains('/'))
         .unwrap_or_else(|| id.chars().take(12).collect());
     let ports = summary.ports.into_iter().flatten();
+
+    // If killport runs in a container, that's often not the network in which Docker opens the
+    // ports. It is if it has the other end of the network of this container.
+    let networks = summary.network_settings.and_then(|s| s.networks);
+    let mut gateways = networks
+        .iter()
+        .flatten()
+        .flat_map(|(_, network)| [&network.gateway, &network.ipv6_gateway])
+        .flatten();
     Some(PublishedContainer {
         container: Container { id, name },
         ports: ports.filter_map(published_port).collect(),
+        is_elsewhere: is_in_container && !gateways.any(|address| is_own_address(address)),
     })
+}
+
+/// Whether killport itself runs in a container.
+fn is_in_container() -> bool {
+    // Docker creates the first one in every container, and Podman the second one.
+    let files = ["/.dockerenv", "/run/.containerenv"];
+    files.iter().any(|file| Path::new(file).exists())
+}
+
+/// Whether this computer has the address, or the container that killport runs in.
+fn is_own_address(address: &str) -> bool {
+    // Programs can't use any other address.
+    let address: Option<IpAddr> = address.parse().ok();
+    address.is_some_and(|address| UdpSocket::bind((address, 0)).is_ok())
 }
 
 fn published_port(port: PortSummary) -> Option<PublishedPort> {
@@ -170,10 +188,7 @@ fn published_port(port: PortSummary) -> Option<PublishedPort> {
 /// Converts an error, and finds out why if Docker couldn't be reached.
 fn to_io_error(error: DockerError) -> Error {
     let kind = match &error {
-        DockerError::SocketNotFoundError(_)
-        | DockerError::DockerResponseServerError {
-            status_code: 404, ..
-        } => ErrorKind::NotFound,
+        DockerError::SocketNotFoundError(_) => ErrorKind::NotFound,
         DockerError::IOError { err } => err.kind(),
         _ => successors(std::error::Error::source(&error), |e| e.source())
             .find_map(|e| e.downcast_ref::<Error>())
@@ -196,6 +211,7 @@ fn is_not_running(error: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bollard::models::{ContainerSummaryNetworkSettings, EndpointSettings};
 
     #[test]
     fn containers_are_described() {
@@ -206,8 +222,9 @@ mod tests {
                 ports: Some(ports),
                 ..Default::default()
             };
-            let found = published_container(summary).unwrap();
+            let found = published_container(summary, false).unwrap();
             assert_eq!(found.container.id, id);
+            assert!(!found.is_elsewhere);
             (found.container.name, found.ports)
         };
         let port = |ip: Option<&str>, public_port, typ| PortSummary {
@@ -242,6 +259,37 @@ mod tests {
 
         assert_eq!(describe(id, &["/shop/db", "/db"], vec![]).0, "db");
         assert_eq!(describe(id, &[], vec![]).0, "4c01db0b339c");
+    }
+
+    #[test]
+    fn the_docker_of_the_host_is_recognized() {
+        let is_elsewhere = |gateways: &[&str], is_in_container| {
+            let network = |gateway: &&str| EndpointSettings {
+                gateway: Some(gateway.to_string()),
+                ..Default::default()
+            };
+            let networks = gateways.iter().map(|g| (g.to_string(), network(g)));
+            let summary = ContainerSummary {
+                id: Some("4c01db0b339c2f8a".to_string()),
+                network_settings: Some(ContainerSummaryNetworkSettings {
+                    networks: Some(networks.collect()),
+                }),
+                ..Default::default()
+            };
+            published_container(summary, is_in_container)
+                .unwrap()
+                .is_elsewhere
+        };
+        // The second address is one that no computer has.
+        let (own, other) = ("127.0.0.1", "192.0.2.1");
+        assert!(is_elsewhere(&[other], true));
+        assert!(is_elsewhere(&["", "no address"], true));
+        assert!(is_elsewhere(&[], true));
+        assert!(!is_elsewhere(&[own], true));
+        assert!(!is_elsewhere(&[other, own], true));
+        // It's normal for Docker Desktop that its network isn't there.
+        assert!(!is_elsewhere(&[other], false));
+        assert!(!is_elsewhere(&[], false));
     }
 
     #[test]

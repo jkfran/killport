@@ -10,7 +10,7 @@ You can also write `sigterm`, `TERM` or `15`. Only the numbers 1, 2, 3, 6, 9, 14
 
 ## What killport expects
 
-These signals are meant to end a program. killport waits up to 5 seconds until it has exited, and it's an error if the program still uses the port then. You can change that with `--timeout`.
+These signals are meant to end a program. killport waits up to 5 seconds until it has exited, and it's an error if the program still uses the port then. You can change that with `--timeout`. With `--timeout 0`, killport only sends the signal, and doesn't check whether that had an effect.
 
 | Signal | Description |
 |---|---|

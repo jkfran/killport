@@ -19,23 +19,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Releases have a file with the checksums of all downloads, `SHA256SUMS`
 
 ### Changed
-- killport waits until everything it killed has stopped, so the port is free when it's done. If something is still running after 5 seconds, or if something else has taken over the port, that's an error with exit code 1. It used to say "Successfully killed" right after sending the signal
+- killport waits until everything it killed has stopped, so the port is free when it's done. If something still uses the port after 5 seconds, or if something else has taken it over, that's an error with exit code 1. It used to say "Successfully killed" right after sending the signal
 - If another program uses the same port as a container, with another address, killport kills both. It used to kill the container without mentioning the program
 - The messages have the name and process ID of a program. On Linux, they used to have the whole command line, which can contain passwords. You can still see it with `--verbose`
 - Wrong options lead to exit code 1 instead of 2, because 2 means that nothing uses a port
+- With `--mode container`, it's an error with exit code 1 if Docker is there but can't be used, for example because you don't have the permission. killport used to say that nothing was found
 - Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill. On Windows, which can't send them, they are an error. killport used to end the program there, no matter what the signal was, or whether it even exists
 - killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
-- Unless you use `--mode process`, killport doesn't kill what containers or virtual machines depend on, such as Docker Desktop, the port forwarders of Podman, or the `ssh` that forwards all ports for Colima
+- Unless you use `--mode process`, killport doesn't kill what containers or virtual machines depend on, such as Docker Desktop, the port forwarders of Podman, or the `ssh` that forwards all ports for Colima. That includes a `docker-proxy` without a container, because Docker starts it a moment before the container
 - If systemd or launchd listens on a port for a service that starts when it's needed, such as SSH, killport tells you to stop the service. It used to send them the signal, which can end everything that a user runs or, as root, restart the computer
 - The downloads are about half as large
 - Building killport needs Rust 1.88 or newer (it was 1.86)
 
 ### Fixed
+- If killport runs in a container that can use the Docker of its host, such as a CI job or a dev container, it leaves the containers of the host alone. It used to kill the one with the same port on the host, although that has nothing to do with the port in this container. If you want that, use `--mode container`
+- If killport runs in a container and can't kill its main process, or can't see a process of another user, it says so. It used to report a success, or that nothing was found
 - A program that uses several of the given ports is reported for each of them. `killport 3000 3001` used to kill it, but then said that nothing was found on the second port and exited with code 2
 - If a process of another user uses the port, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
 - If killport can't find out which ports are in use, that's an error. It used to say that nothing was found
 - If one process on a port can't be killed, the others still are
-- killport no longer hangs if Docker doesn't respond. It gives up after 5 seconds and continues with processes, unless you use `--mode container`
+- killport no longer hangs if Docker doesn't respond. It stops looking for containers after 5 seconds and continues with processes, unless you use `--mode container`
 - Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. The containers of a pod share their ports, so killport tells you to stop those yourself
 - On macOS, killport finds programs whose name is long and contains letters such as `é` or `語`. It used to say that nothing was found if macOS had cut the name within such a letter
 

@@ -6,7 +6,7 @@
 //! use killport::{KillOptions, Killport, Mode};
 //!
 //! # fn main() -> std::io::Result<()> {
-//! let killport = Killport::new()?;
+//! let killport = Killport::new();
 //! for listener in killport.find([3000], Mode::Auto)? {
 //!     println!("{} uses port {}", listener.service, listener.port);
 //! }
@@ -19,7 +19,7 @@
 //! # }
 //! ```
 //!
-//! All functions block until they are done. Async programs should call them on a thread where
+//! All functions block until they are done. Async programs have to call them on a thread where
 //! that is allowed, for example with `tokio::task::spawn_blocking`.
 //!
 //! # Features
@@ -47,37 +47,37 @@ pub use system::{Container, Process, Protocol};
 use find::{Found, Search};
 use log::{Level, info, log_enabled};
 use std::collections::BTreeSet;
-use std::io::Result;
+use std::io::{Error, ErrorKind, Result};
 use system::RealSystem;
 
 /// Finds and kills what uses a port.
+#[derive(Debug, Clone, Default)]
 pub struct Killport {
     system: RealSystem,
 }
 
 impl Killport {
-    /// Gets ready.
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            system: RealSystem::new()?,
-        })
+    /// Creates one for this computer.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Finds the processes and containers that listen on `ports`.
     ///
-    /// This includes some that killport refuses to kill. See [`Listener::refusal`].
+    /// This includes some that killport refuses to kill. See [`Listener::refusal`]. The process
+    /// that calls this is left out.
     ///
     /// # Errors
     ///
-    /// It's an error if the system doesn't tell which ports are in use. With
-    /// [`Mode::Container`], it's also an error if there is a container runtime that can't be
-    /// used.
+    /// It's an error if the system doesn't tell which ports are in use, or if one of `ports`
+    /// can't exist. With [`Mode::Container`], it's also an error if there is a container runtime
+    /// that can't be used.
     pub fn find<P: Into<PortRange>>(
         &self,
         ports: impl IntoIterator<Item = P>,
         mode: Mode,
     ) -> Result<Vec<Listener>> {
-        Ok(self.look(&mut self.search(ports, mode))?.listeners)
+        Ok(self.look(&mut self.search(ports, mode)?)?.listeners)
     }
 
     /// Kills everything that listens on `ports`, and checks whether they are free
@@ -95,7 +95,7 @@ impl Killport {
         mode: Mode,
         options: &KillOptions,
     ) -> Result<Vec<KillResult>> {
-        let mut search = self.search(ports, mode);
+        let mut search = self.search(ports, mode)?;
         let found = self.look(&mut search)?;
         Ok(kill::kill(&mut search, &found, options))
     }
@@ -111,9 +111,11 @@ impl Killport {
         &self,
         ports: impl IntoIterator<Item = P>,
         mode: Mode,
-    ) -> Search<'_, RealSystem> {
-        let ports = ports.into_iter().map(Into::into).collect();
-        Search::new(&self.system, ports, mode)
+    ) -> Result<Search<'_, RealSystem>> {
+        let ports = ports.into_iter().map(|ports| ports.into().check());
+        let ports = ports.collect::<std::result::Result<_, _>>();
+        let ports = ports.map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        Ok(Search::new(&self.system, ports, mode))
     }
 
     fn look(&self, search: &mut Search<RealSystem>) -> Result<Found> {

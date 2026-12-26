@@ -79,8 +79,6 @@ pub(crate) enum Role {
     /// Containers or virtual machines depend on it, because it runs them or forwards their
     /// ports.
     ContainerRuntime,
-    /// It's a docker-proxy, which forwards one port to one Docker container.
-    DockerProxy,
 }
 
 /// A container.
@@ -113,11 +111,14 @@ pub(crate) struct Socket {
     pub owner: Owner,
 }
 
-/// A container, and the ports of this computer that lead to it.
-#[derive(Debug, Clone)]
+/// A container, and the ports that lead to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PublishedContainer {
     pub container: Container,
     pub ports: Vec<PublishedPort>,
+    /// Whether these are the ports of another computer, as far as killport is concerned. That's
+    /// the case if killport runs in a container, and uses the Docker of the host.
+    pub is_elsewhere: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +133,8 @@ pub(crate) trait System {
     /// Finds the sockets that listen on the wanted ports.
     ///
     /// Client sockets are left out. Their port is just a number that the system picked for
-    /// an outgoing connection, so it would lead to an unrelated program.
+    /// an outgoing connection, so it would lead to an unrelated program. The sockets of this
+    /// process are left out, too.
     fn find_sockets(&self, is_wanted: &dyn Fn(u16) -> bool) -> io::Result<Vec<Socket>>;
 
     /// Lists the containers that are running. There are none without a container runtime.
@@ -158,24 +160,22 @@ pub(crate) trait System {
 }
 
 /// The computer that killport really runs on.
-pub(crate) struct RealSystem {
-    docker: docker::Docker,
-}
-
-impl RealSystem {
-    pub fn new() -> io::Result<Self> {
-        let docker = docker::Docker::new()?;
-        Ok(Self { docker })
-    }
-}
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RealSystem;
 
 impl System for RealSystem {
     fn find_sockets(&self, is_wanted: &dyn Fn(u16) -> bool) -> io::Result<Vec<Socket>> {
-        platform::find_sockets(is_wanted)
+        let mut sockets = platform::find_sockets(is_wanted)?;
+        // A server that starts killport can pass its sockets on to it by accident.
+        sockets.retain(|socket| match &socket.owner {
+            Owner::Process(process) => process.pid != std::process::id(),
+            Owner::Hidden { .. } => true,
+        });
+        Ok(sockets)
     }
 
     fn list_containers(&self) -> io::Result<Vec<PublishedContainer>> {
-        self.docker.list()
+        docker::list()
     }
 
     fn signal_process(&self, process: &Process, signal: Signal) -> io::Result<()> {
@@ -183,7 +183,7 @@ impl System for RealSystem {
     }
 
     fn signal_container(&self, container: &Container, signal: Option<Signal>) -> io::Result<()> {
-        self.docker.signal(container, signal)
+        docker::signal(container, signal)
     }
 
     fn is_process_running(&self, process: &Process) -> bool {
@@ -191,7 +191,7 @@ impl System for RealSystem {
     }
 
     fn is_container_running(&self, container: &Container) -> io::Result<bool> {
-        self.docker.is_running(container)
+        docker::is_running(container)
     }
 
     fn now(&self) -> Instant {
@@ -203,6 +203,21 @@ impl System for RealSystem {
     }
 }
 
+impl Signal {
+    /// Whether this system can send the signal to a process. Windows only has a replacement
+    /// for those that are meant to end a program. Containers can get all signals.
+    // This is here because build.rs uses the file with the rest, but not this one.
+    pub fn is_supported(self) -> bool {
+        platform::is_supported(self)
+    }
+}
+
+/// The error for a signal that isn't supported.
+fn not_supported(signal: Signal) -> io::Error {
+    let message = format!("this system can't send {signal} to a process");
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
 /// Finds out what a program does for others, going by its file name.
 ///
 /// All systems use the same list, because the names of other systems do no harm.
@@ -210,9 +225,8 @@ fn role_of_program(name: &str) -> Role {
     let name = name.to_ascii_lowercase();
     match name.strip_suffix(".exe").unwrap_or(&name) {
         "launchd" | "systemd" => Role::System,
-        "docker-proxy" => Role::DockerProxy,
         // Docker
-        "containerd" | "dockerd" | "rootlesskit" | "vpnkit" | "vpnkit-bridge" => {
+        "containerd" | "docker-proxy" | "dockerd" | "rootlesskit" | "vpnkit" | "vpnkit-bridge" => {
             Role::ContainerRuntime
         }
         // Podman and CRI-O
@@ -316,6 +330,7 @@ mod tests {
     fn the_role_depends_on_the_name() {
         for name in [
             "dockerd",
+            "docker-proxy",
             "com.docker.backend",
             "com.docker.backend.exe",
             "OrbStack Helper",
@@ -327,7 +342,6 @@ mod tests {
         ] {
             assert_eq!(role_of_program(name), Role::ContainerRuntime, "{name}");
         }
-        assert_eq!(role_of_program("docker-proxy"), Role::DockerProxy);
         assert_eq!(role_of_program("launchd"), Role::System);
         assert_eq!(role_of_program("systemd"), Role::System);
         for name in [

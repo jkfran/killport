@@ -36,6 +36,17 @@ impl PortRange {
     pub fn count(self) -> usize {
         (self.first..=self.last).count()
     }
+
+    /// Makes sure that these are ports that can be in use.
+    pub(crate) fn check(self) -> Result<Self, ParsePortError> {
+        if self.first == 0 || self.last == 0 {
+            Err(ParsePortError(Problem::OutOfRange))
+        } else if self.first > self.last {
+            Err(ParsePortError(Problem::Reversed))
+        } else {
+            Ok(self)
+        }
+    }
 }
 
 impl From<u16> for PortRange {
@@ -114,20 +125,16 @@ impl FromStr for PortRange {
         let text = text.strip_prefix(':').unwrap_or(text);
         let is_number =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-        let port = |text: &str| match text.parse() {
-            Ok(0) | Err(_) => Err(ParsePortError(Problem::OutOfRange)),
-            Ok(port) => Ok(port),
+        let port = |text: &str| {
+            let port: Result<u16, _> = text.parse();
+            port.map_err(|_| ParsePortError(Problem::OutOfRange))
         };
         if is_number(text) {
-            return port(text).map(Self::from);
+            return Self::from(port(text)?).check();
         }
         match text.split_once('-') {
             Some((first, last)) if is_number(first) && is_number(last) => {
-                let (first, last) = (port(first)?, port(last)?);
-                if first > last {
-                    return Err(ParsePortError(Problem::Reversed));
-                }
-                Ok(Self { first, last })
+                Self::from(port(first)?..=port(last)?).check()
             }
             _ => {
                 let services = std::fs::read(services_file())

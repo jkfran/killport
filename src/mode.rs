@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 /// Where to look for what uses a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Mode {
     /// Processes and containers.
     #[default]
@@ -12,12 +13,15 @@ pub enum Mode {
     /// Processes only.
     Process,
     /// Containers only.
+    ///
+    /// If killport runs in a container that can use the Docker of its host, this is the only
+    /// mode that finds the containers of the host.
     Container,
 }
 
 impl Mode {
     /// The names of all modes.
-    pub const NAMES: [&'static str; 3] = ["auto", "process", "container"];
+    pub const NAMES: &[&str] = &["auto", "process", "container"];
 }
 
 impl fmt::Display for Mode {
@@ -60,7 +64,7 @@ mod tests {
     #[test]
     fn names_can_be_parsed() {
         for name in Mode::NAMES {
-            assert_eq!(name.parse::<Mode>().unwrap().to_string(), name);
+            assert_eq!(name.parse::<Mode>().unwrap().to_string(), *name);
         }
         let error = "Auto".parse::<Mode>().unwrap_err();
         assert_eq!(error.to_string(), "the modes are auto, process, container");

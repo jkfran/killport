@@ -226,16 +226,23 @@ fn signals_can_be_chosen() {
     }
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_can_only_end_programs() {
+fn not_every_system_has_every_signal() {
+    // Windows can only end a program.
+    let missing = match std::env::consts::OS {
+        "windows" => "SIGHUP",
+        "macos" => "SIGPWR",
+        _ => "SIGINFO",
+    };
     let port = free_port();
     let mut server = Server::start([port]);
     let expected = format!(
-        "Port {port}: Failed to kill {}: Windows can't send SIGHUP to a process\n",
+        "Port {port}: Failed to kill {}: this system can't send {missing} to a process\n",
         server.service()
     );
-    killport(format!("{port} --signal SIGHUP")).assert(1, "", &expected);
+    for option in ["--dry-run", ""] {
+        killport(format!("{port} --signal {missing} {option}")).assert(1, "", &expected);
+    }
     assert!(server.is_running());
 }
 
@@ -312,11 +319,10 @@ fn a_program_that_comes_back_is_an_error() {
         server.service()
     );
     assert_eq!(output.stdout, killed);
-    let start = format!(
-        "Port {port}: In use again, by process '{}' (PID ",
-        server.name()
-    );
+    let start = format!("Port {port}: In use by process '{}' (PID ", server.name());
+    let end = ") now. Try again, or stop what starts it whenever it ends\n";
     assert!(output.stderr.starts_with(&start), "{output:?}");
+    assert!(output.stderr.ends_with(end), "{output:?}");
     assert_eq!(output.code, Some(1));
 }
 
@@ -506,12 +512,12 @@ fn results_can_be_json() {
             "error": null,
         }])
     };
-    for (option, status) in [
-        ("--list", "listening"),
-        ("--dry-run", "would_kill"),
-        ("--dry-run --signal SIGHUP", "would_signal"),
-        ("--graceful", "killed"),
-    ] {
+    let mut options = vec![("--list", "listening"), ("--dry-run", "would_kill")];
+    if cfg!(unix) {
+        options.push(("--dry-run --signal SIGHUP", "would_signal"));
+    }
+    options.push(("--graceful", "killed"));
+    for (option, status) in options {
         let result = json_of(format!("{port} {option}"));
         assert_eq!(result, (Some(0), entry(status), String::new()), "{option}");
     }
@@ -569,6 +575,23 @@ fn messages_can_be_hidden() {
     let output = killport(format!("{port} -vvv --no-fail"));
     assert_eq!(output.code, Some(0));
     assert_eq!(output.stdout, expected);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn printing_can_fail() {
+    let port = free_port();
+    for option in ["--json", "--list", "--no-fail"] {
+        let _server = Server::start([port]);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_killport"));
+        command.args([&port.to_string(), option]);
+        // This behaves like a disk that is full.
+        command.stdout(std::fs::File::create("/dev/full").unwrap());
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("Can't print the results: "), "{stderr}");
+        assert_eq!(output.status.code(), Some(1), "{option}");
+    }
 }
 
 // ─── Mistakes ────────────────────────────────────────────────────────────────

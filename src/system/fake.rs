@@ -55,12 +55,21 @@ impl State {
             started: self.clock.as_millis() as u64,
             role: role_of_program(name),
         };
-        self.processes.push(process.clone());
-        self.sockets.extend(ports.map(|(port, protocol)| Socket {
+        self.processes.push(process);
+        for port in ports {
+            self.listen(pid, port);
+        }
+    }
+
+    /// Makes a process listen on another port.
+    pub fn listen(&mut self, pid: u32, (port, protocol): Endpoint) {
+        let mut processes = self.processes.iter();
+        let process = processes.find(|process| process.pid == pid).unwrap();
+        self.sockets.push(Socket {
             port,
             protocol,
             owner: Owner::Process(process.clone()),
-        }));
+        });
     }
 
     /// Adds a socket of a process that the system doesn't show.
@@ -77,6 +86,13 @@ impl State {
 
     /// Starts a container that publishes some ports.
     pub fn publish<const N: usize>(&mut self, name: &str, ports: [Endpoint; N]) {
+        self.publish_elsewhere(name, ports);
+        self.containers.last_mut().unwrap().is_elsewhere = false;
+    }
+
+    /// Starts a container that publishes some ports, but in another network than the one that
+    /// killport uses.
+    pub fn publish_elsewhere<const N: usize>(&mut self, name: &str, ports: [Endpoint; N]) {
         self.containers.push(PublishedContainer {
             container: Container {
                 id: format!("id of {name}"),
@@ -89,6 +105,7 @@ impl State {
                     protocol,
                 })
                 .into(),
+            is_elsewhere: true,
         });
     }
 

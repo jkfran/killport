@@ -125,7 +125,7 @@ killport --no-fail 8080
 | `-m, --mode <MODE>` | Look for processes (`process`), containers (`container`), or both (`auto`, the default) |
 | `-s, --signal <SIGNAL>` | The [signal](SIGNALS.md) to send, such as `SIGTERM`, `TERM` or `15` (default: `SIGKILL`) |
 | `--graceful` | Send a `SIGTERM` first, and a `SIGKILL` to what is still running after the timeout |
-| `--timeout <SECONDS>` | How long to wait until everything has stopped (default: 5) |
+| `--timeout <SECONDS>` | How long to wait until everything has stopped, or `0` to not check it (default: 5) |
 | `--dry-run` | Show what would be killed, without killing it |
 | `--no-fail` | Don't treat it as a failure if nothing uses a port |
 | `--json` | Print the results as [JSON](#json) |
@@ -179,8 +179,8 @@ With `--json`, killport prints an array with an object for everything it has fou
 | `listening` | It listens on the port (`--list`) |
 | `would_kill`, `would_signal` | It would get a signal (`--dry-run`) |
 | `killed` | It's gone |
-| `signaled` | It got the signal and is still running, which is fine for [this signal](SIGNALS.md#what-killport-expects) |
-| `stopped_listening` | It has closed the port, but is still running |
+| `signaled` | It got the signal and is still running, which is fine for [this signal](SIGNALS.md#what-killport-expects), or with `--timeout 0` |
+| `stopped_listening` | It has closed the port, but is still running, as far as killport can see |
 | `failed` | It still uses the port, and `error` says why |
 
 There is no JSON if killport can't even look at the ports, for example because an option is wrong. The exit code is `1` then, and the message goes to stderr.
@@ -191,7 +191,7 @@ killport kills everything that **listens** on the port. A program that just has 
 
 If a **container** publishes the port, killport kills the container instead of the process that forwards the port, such as `docker-proxy` or `OrbStack Helper`. If another program uses the same port next to the container, with another address, it's killed as well.
 
-Then killport **waits** until everything has stopped, and checks that the ports are free. If something is still running after 5 seconds, or something else has taken over the port, it tells you and exits with `1`.
+Then killport **waits** until everything has stopped, and checks that the ports are free. If something still uses one of them after 5 seconds, or something else has taken it over, it tells you and exits with `1`. It can't know what happens after that: systemd and other supervisors often start a program again a moment later. Stop their service instead.
 
 It refuses to kill some things, and tells you what to do instead:
 
@@ -202,7 +202,7 @@ It refuses to kill some things, and tells you what to do instead:
 
 ### Container runtimes
 
-killport uses the same Docker as the `docker` command: the one that `DOCKER_HOST` or the current Docker context points to, if it's on this computer. That covers Docker Desktop, OrbStack and Colima.
+killport uses the same Docker as the `docker` command: the socket that `DOCKER_HOST` or the current Docker context points to. That covers Docker Desktop, OrbStack and Colima. Docker on other computers is ignored, and so is every other `tcp://` or `ssh://` address.
 
 For Podman on Linux, start its Docker-compatible API and point `DOCKER_HOST` to it:
 
@@ -210,6 +210,14 @@ For Podman on Linux, start its Docker-compatible API and point `DOCKER_HOST` to 
 systemctl --user enable --now podman.socket
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 ```
+
+### Inside a container
+
+killport also works in a container, such as a CI job or a dev container:
+
+- It frees the ports of this container. If it can use the Docker of the host, it leaves the containers of the host alone, unless you use `--mode container`.
+- The main process of the container can't be killed from inside. Stop the container instead.
+- Root can only see which ports the processes of other users have if the container was started with `--cap-add SYS_PTRACE`.
 
 ## Library
 
@@ -224,7 +232,7 @@ killport = { version = "2.1", default-features = false, features = ["containers"
 use killport::{KillOptions, Killport, Mode};
 
 fn main() -> std::io::Result<()> {
-    let killport = Killport::new()?;
+    let killport = Killport::new();
     for result in killport.kill([3000], Mode::Auto, &KillOptions::default())? {
         match result.result {
             Ok(_) => println!("{} doesn't use the port anymore", result.listener.service),

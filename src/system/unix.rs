@@ -1,7 +1,7 @@
 //! What Linux and macOS have in common.
 
-use super::platform::is_running;
-use super::{Owner, Process, Protocol, Socket};
+use super::platform::{can_see_all_processes, is_running};
+use super::{Owner, Process, Protocol, Socket, not_supported};
 use crate::Signal;
 use log::info;
 use nix::errno::Errno;
@@ -67,7 +67,7 @@ impl Search {
                 protocol: socket.protocol,
                 owner: Owner::Hidden {
                     user: Some(user.map_or_else(|| socket.uid.to_string(), |user| user.name)),
-                    needs_permission: !Uid::effective().is_root(),
+                    needs_permission: !can_see_all_processes(),
                 },
             };
             if !self.found.contains(&socket) {
@@ -78,18 +78,31 @@ impl Search {
     }
 }
 
+/// Whether this system has the signal.
+pub(super) fn is_supported(signal: Signal) -> bool {
+    number_of(signal).is_some()
+}
+
+fn number_of(signal: Signal) -> Option<nix::sys::signal::Signal> {
+    signal.name().parse().ok()
+}
+
 /// Sends `signal` to a process. It's fine if the process is already gone.
 pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
-    let Ok(number) = signal.name().parse::<nix::sys::signal::Signal>() else {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            format!("this system has no {signal}"),
-        ));
+    let Some(number) = number_of(signal) else {
+        return Err(not_supported(signal));
     };
     // Zero and negative numbers would stand for groups of processes.
     let Some(pid) = i32::try_from(process.pid).ok().filter(|pid| *pid > 0) else {
         return Err(Error::new(ErrorKind::InvalidInput, "not a process ID"));
     };
+    if pid == 1 && signal == Signal::KILL {
+        // The system would ignore it, without an error.
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "it's the main process of a container, so it can only be killed from outside",
+        ));
+    }
 
     // Its process ID can belong to another process by now.
     if !is_running(process) {
@@ -174,11 +187,30 @@ mod tests {
     }
 
     #[test]
+    fn main_processes_can_not_be_killed() {
+        // If this test ever fails, this isn't the process that has this ID.
+        let main = Process {
+            started: u64::MAX,
+            ..made_up(1)
+        };
+        let error = signal(&main, Signal::KILL).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        // They decide themselves what the other signals do.
+        signal(&main, Signal::TERM).unwrap();
+    }
+
+    #[test]
     fn not_every_system_has_every_signal() {
         let is_macos = cfg!(target_os = "macos");
         let name = if is_macos { "SIGPWR" } else { "SIGINFO" };
-        let error = signal(&made_up(1 << 30), name.parse().unwrap()).unwrap_err();
-        assert_eq!(error.to_string(), format!("this system has no {name}"));
+        let missing: Signal = name.parse().unwrap();
+        assert!(!missing.is_supported());
+        let error = signal(&made_up(1 << 30), missing).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("this system can't send {name} to a process")
+        );
+        assert!(Signal::HUP.is_supported());
     }
 
     #[test]
@@ -203,7 +235,7 @@ mod tests {
                 81,
                 Owner::Hidden {
                     user: Some("root".to_string()),
-                    needs_permission: !Uid::effective().is_root(),
+                    needs_permission: !can_see_all_processes(),
                 },
             ),
         ];
