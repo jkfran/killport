@@ -900,6 +900,31 @@ mod tests {
     }
 
     #[test]
+    fn programs_of_other_users_are_unlikely_forwarders() {
+        // The process of root forwards the port to the container. The other one uses another
+        // address, and stays.
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.hide("root", tcp(8080));
+            now.hide("mail", tcp(8080));
+            now.react("web", |now, _| {
+                now.end("web");
+                now.close(8080);
+                now.hide("mail", tcp(8080));
+            });
+        });
+        assert_eq!(
+            kill_all(&computer, Mode::Auto, &KillOptions::default()),
+            [
+                "8080 container 'web': Killed",
+                "8080 a process of user 'mail': Refused(NoPermission)",
+            ]
+        );
+        // So there was nothing to wait for.
+        assert_eq!(computer.clock(), 0);
+    }
+
+    #[test]
     fn programs_in_another_network_are_no_forwarders() {
         // killport runs in a container, which has its own server on the same port.
         let computer = Computer::new(|now| {

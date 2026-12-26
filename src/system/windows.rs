@@ -67,21 +67,10 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
     };
     let mut sockets = vec![];
     for entry in entries {
-        let process = find_process(entry.pid);
         let socket = Socket {
             port: entry.port,
             protocol: entry.protocol,
-            owner: match process.filter(|process| entry.can_belong_to(process, now())) {
-                Some(process) => Owner::Process(process),
-                // The process has ended, but the socket is still there. That's normal for a
-                // moment, or if a program that it started has got the socket, too.
-                None => Owner::Hidden {
-                    user: None,
-                    needs_permission: false,
-                    candidates: find_heirs(&entry, &listed, &mut find_process),
-                    is_foreign: false,
-                },
-            },
+            owner: find_owner(&entry, &listed, &mut find_process),
         };
         // Many programs have a socket for IPv4 and another one for IPv6.
         if !sockets.contains(&socket) {
@@ -89,6 +78,26 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         }
     }
     Ok(sockets)
+}
+
+/// Finds out who has a socket.
+fn find_owner(
+    entry: &Entry,
+    listed: &HashMap<u32, ListedProcess>,
+    find_process: &mut impl FnMut(u32) -> Option<Process>,
+) -> Owner {
+    let process = find_process(entry.pid);
+    match process.filter(|process| entry.can_belong_to(process, now())) {
+        Some(process) => Owner::Process(process),
+        // The process has ended, but the socket is still there. That's normal for a moment, or
+        // if a program that it started has got the socket, too.
+        None => Owner::Hidden {
+            user: None,
+            needs_permission: false,
+            candidates: find_heirs(entry, listed, find_process),
+            is_foreign: false,
+        },
+    }
 }
 
 /// Finds the processes that can have got a socket from the one that opened it. Development
@@ -758,15 +767,16 @@ mod tests {
     }
 
     #[test]
-    fn heirs_are_found() {
+    fn the_opener_of_a_socket_can_be_gone() {
         let entry = Entry {
             port: 5000,
             protocol: Protocol::Tcp,
             pid: 42,
             opened: 100 * SECOND,
         };
-        // The ID of a process, the one of its parent, and when it was started.
-        let heirs = |processes: &[(u32, u32, u64)]| -> Vec<u32> {
+        // Each process has an ID, the one of its parent, and the time of its start. This returns
+        // the process that has the socket, or those that could have it.
+        let owner = |processes: &[(u32, u32, u64)]| -> std::result::Result<u32, Vec<u32>> {
             let listed = processes.iter().map(|(pid, parent, _)| {
                 let name = "python.exe".to_string();
                 let parent = *parent;
@@ -781,18 +791,23 @@ mod tests {
                     role: Role::Program,
                 })
             };
-            let heirs = find_heirs(&entry, &listed.collect(), &mut find_process);
-            heirs.into_iter().map(|heir| heir.pid).collect()
+            match find_owner(&entry, &listed.collect(), &mut find_process) {
+                Owner::Process(process) => Ok(process.pid),
+                Owner::Hidden { candidates, .. } => {
+                    Err(candidates.into_iter().map(|heir| heir.pid).collect())
+                }
+            }
         };
-        // These were started by another process, or before the socket was opened. The times
-        // aren't exact.
-        let others = [(50, 1, 101), (51, 42, 98)];
-        assert_eq!(heirs(&others), [0; 0]);
         let children = [(53, 42, 101), (52, 42, 99)];
-        assert_eq!(heirs(&[&others[..], &children].concat()), [52, 53]);
+        assert_eq!(owner(&[&children[..], &[(42, 1, 90)]].concat()), Ok(42));
+        assert_eq!(owner(&children), Err(vec![52, 53]));
         // Another process has the ID now, and has started one itself.
         let successor = [(42, 1, 200), (54, 42, 201)];
-        assert_eq!(heirs(&[&children[..], &successor].concat()), [52, 53]);
+        let processes = [&children[..], &successor].concat();
+        assert_eq!(owner(&processes), Err(vec![52, 53]));
+        // These were started by another process, or before the socket was opened. The times
+        // aren't exact.
+        assert_eq!(owner(&[(50, 1, 101), (51, 42, 98)]), Err(vec![]));
     }
 
     #[test]

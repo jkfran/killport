@@ -352,6 +352,7 @@ mod tests {
             port(Some("0.0.0.0"), Some(8080), Some(PortSummaryTypeEnum::TCP)),
             port(Some("::"), Some(8080), Some(PortSummaryTypeEnum::TCP)),
             port(None, Some(53), Some(PortSummaryTypeEnum::UDP)),
+            port(None, Some(36412), Some(PortSummaryTypeEnum::SCTP)),
             port(None, Some(54), None),
             // This one is only open for other containers.
             port(None, None, Some(PortSummaryTypeEnum::TCP)),
@@ -360,6 +361,7 @@ mod tests {
             published("0.0.0.0", 8080, Protocol::Tcp),
             published("::", 8080, Protocol::Tcp),
             published("", 53, Protocol::Udp),
+            published("", 36412, Protocol::Sctp),
             published("", 54, Protocol::Tcp),
         ];
         let id = "4c01db0b339c2f8a";

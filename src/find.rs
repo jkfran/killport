@@ -304,7 +304,7 @@ impl<'a, S: System> Search<'a, S> {
     }
 }
 
-/// Whether the socket just forwards its port to a container.
+/// Whether the socket could be what forwards a port to a container.
 ///
 /// Another program can use the same port, but with another address, so this has to tell them
 /// apart. The most likely one is a known container runtime. Without root, it can also be
@@ -360,7 +360,7 @@ fn add(
 #[derive(Debug)]
 pub(crate) struct Found {
     pub listeners: Vec<Listener>,
-    /// The sockets that just forward their port to one of the containers.
+    /// The sockets that forward their port to one of the containers, or could do that.
     pub forwarders: Vec<Socket>,
     /// All sockets that were seen.
     pub sockets: Vec<Socket>,

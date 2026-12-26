@@ -297,6 +297,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn hidden_processes_can_run_containers() {
+        let is_foreign = |uid| {
+            let list = || HashMap::from([(1, socket(80, uid))]);
+            let found = Search::new(list()).finish(|| Ok(list())).unwrap();
+            let [Socket { owner, .. }] = &found[..] else {
+                panic!("There should be one socket: {found:?}");
+            };
+            matches!(owner, Owner::Hidden { is_foreign, .. } if *is_foreign)
+        };
+        let own = Uid::effective();
+        assert!(!is_foreign(own.as_raw()));
+        assert!(!is_foreign(0));
+        // Root can use the containers of everyone.
+        assert_eq!(is_foreign(4_000_000), !own.is_root());
+    }
+
+    #[test]
     fn sockets_of_other_users_are_recognized() {
         let program = find_process(std::process::id()).unwrap();
         let own = Uid::effective().as_raw();

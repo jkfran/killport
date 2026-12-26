@@ -19,6 +19,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -539,8 +541,8 @@ fn docker_config(folder: &Path, name: &str, host: Option<&str>) -> PathBuf {
 }
 
 /// Answers requests like Docker does. `answer` gets the path of each request. If it returns
-/// nothing, there is no answer, and `null` means that there is no such container. Returns the
-/// value for the `DOCKER_HOST` variable.
+/// nothing, there is no answer. `null` means that there is no such container, and a string is
+/// an error message. Returns the value for the `DOCKER_HOST` variable.
 #[cfg(unix)]
 fn fake_docker(socket: &Path, answer: impl Fn(&str) -> Option<Value> + Send + 'static) -> String {
     use std::io::{BufRead, BufReader};
@@ -562,6 +564,9 @@ fn fake_docker(socket: &Path, answer: impl Fn(&str) -> Option<Value> + Send + 's
                 Some(answer) => {
                     let (status, answer) = match answer {
                         Value::Null => ("404 Not Found", json!({"message": "no such container"})),
+                        Value::String(message) => {
+                            ("500 Internal Server Error", json!({"message": message}))
+                        }
                         answer => ("200 OK", answer),
                     };
                     let answer = answer.to_string();
@@ -681,6 +686,44 @@ fn docker_can_fail_to_respond() {
     containers.assert(1, "", &format!("{problem}\n"));
     // Docker gets one chance, and not one for each port.
     assert!(started.elapsed().as_secs() < 18, "{:?}", started.elapsed());
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_can_refuse_to_kill() {
+    let port = free_port();
+    let ports = json!([{"PrivatePort": 80, "PublicPort": port, "Type": "tcp"}]);
+    for is_running in [true, false] {
+        let list = json!([describe("web", OWN_GATEWAY, &ports)]);
+        let was_asked = AtomicBool::new(false);
+        let folder = tempfile::tempdir().unwrap();
+        let host = fake_docker(&folder.path().join("docker.sock"), move |path| {
+            Some(match path {
+                "/containers/json" if is_running || !was_asked.load(SeqCst) => list.clone(),
+                "/containers/json" => json!([]),
+                "/containers/web/kill" => {
+                    was_asked.store(true, SeqCst);
+                    json!("cannot kill container: web: permission denied")
+                }
+                "/containers/web/json" => json!({"State": {"Running": is_running}}),
+                _ => panic!("{path}"),
+            })
+        });
+        let output = killport_with(port, |command| {
+            command.env("DOCKER_HOST", host);
+        });
+        if is_running {
+            let error = format!(
+                "Port {port}: Failed to kill container 'web': Docker responded with status code \
+                 500: cannot kill container: web: permission denied\n"
+            );
+            output.assert(1, "", &error);
+        } else {
+            // It has stopped on its own in the meantime.
+            let success = format!("Successfully killed container 'web' listening on port {port}\n");
+            output.assert(0, &success, "");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -819,6 +862,30 @@ fn the_socket_can_be_out_of_reach() {
             common::sudo()
         ),
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_can_have_the_port_of_a_container() {
+    // Colima and OrbStack start a container even if its port is taken.
+    let port = free_port();
+    let server = Server::start([port]);
+    let ports = json!([{"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": port, "Type": "tcp"}]);
+    let list = json!([describe("web", OWN_GATEWAY, &ports)]);
+    let folder = tempfile::tempdir().unwrap();
+    let host = fake_docker(&folder.path().join("docker.sock"), move |_| {
+        Some(list.clone())
+    });
+    let output = killport_with(format!("{port} --dry-run"), |command| {
+        command.env("DOCKER_HOST", host);
+    });
+    let expected = format!("Would kill container 'web' listening on port {port}\n");
+    let error = format!(
+        "Port {port}: In use by {}, which could be what forwards the port to a container. If it \
+         isn't, use --mode process to kill it\n",
+        server.service()
+    );
+    output.assert(1, &expected, &error);
 }
 
 #[cfg(unix)]
