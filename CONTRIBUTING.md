@@ -5,7 +5,7 @@ Thank you for considering a contribution to killport! Please read our [Code of C
 ## Reporting bugs or requesting features
 
 - Check the existing [issues](https://github.com/jkfran/killport/issues). If there is one that matches, add a comment or a reaction to it.
-- Otherwise, create a new one. For a bug, include what `killport --version` and `killport --dry-run -vv <port>` print, and your operating system. Look at the output first: it contains the command lines of programs, which can have passwords in them.
+- Otherwise, create a new one. For a bug, include what `killport --version` and `killport --dry-run -vv <port>` print, and your operating system. Look at the output first: it contains the command lines of programs, and the names of containers. Both can have something in them that you don't want to share, such as passwords.
 - Report security problems [in private](SECURITY.md).
 
 ## Contributing code
@@ -26,7 +26,8 @@ You need Rust 1.88 or newer.
 | `src/lib.rs` | The library that the command uses |
 | `src/find.rs` | Decides what uses a port, and whether killport may kill it |
 | `src/kill.rs` | Kills it, and checks whether that worked |
-| `src/system/` | Everything that is different on Linux, macOS, and Windows, and Docker |
+| `src/system.rs` | What killport needs from the computer, and the names of the programs that containers and virtual machines depend on |
+| `src/system/` | How that works on Linux, macOS, and Windows, and with Docker |
 | `src/system/fake.rs` | A simulated computer for the tests of `find.rs` and `kill.rs` |
 | `build.rs` | Writes the shell completions and the man page |
 
@@ -51,4 +52,20 @@ cargo test --test containers -- --ignored
 cargo test --test permissions -- --ignored
 ```
 
+If you interrupt the tests with Docker, this removes the containers that they leave behind:
+
+```sh
+docker rm --force $(docker ps --all --quiet --filter name=killport-test-)
+```
+
 If you can't run all of this, don't worry. For each pull request, all tests run on Linux, macOS, and Windows, once a maintainer has approved that.
+
+## Releases
+
+This is for maintainers:
+
+1. Set the version in `Cargo.toml`, and run `cargo check`, which updates `Cargo.lock`.
+2. In [CHANGELOG.md](CHANGELOG.md), give the changes a heading with the version and the date.
+3. Merge that. When all checks on `main` have passed, a workflow publishes the version on crates.io and GitHub. It waits if the heading says "Unreleased" instead of a date.
+
+On the first day of each month, another workflow updates the dependencies, and releases that as a patch version. It includes fixes that nobody has released yet. If there are other changes under "Unreleased", it fails, because someone has to choose the version for them.

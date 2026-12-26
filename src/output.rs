@@ -58,6 +58,10 @@ impl Entry {
 
     /// Something that killport has tried to kill, or would try to kill if this wasn't a dry run.
     pub fn with_result(result: KillResult, is_dry_run: bool) -> Self {
+        let mut candidates = vec![];
+        if let Service::Hidden { candidates: c, .. } = &result.listener.service {
+            candidates.extend(c.iter().map(|process| (process.name.clone(), process.pid)));
+        }
         let mut entry = Self::listed(result.listener);
         entry.status = match result.result {
             Ok(Outcome::Signaled) if is_dry_run => Status::WouldSignal,
@@ -66,7 +70,8 @@ impl Entry {
             Ok(Outcome::StoppedListening) => Status::StoppedListening,
             Ok(_) => Status::Killed,
             Err(e) => {
-                entry.error = Some(explain(&entry.service, entry.pid, &e));
+                let error = explain(&entry.service, entry.pid, &e);
+                entry.error = Some(error + &name_candidates(&candidates));
                 Status::Failed
             }
         };
@@ -120,11 +125,16 @@ fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
              It can be a part of the kernel, or run in a container"
         ),
         KillError::Refused(Refusal::System) if cfg!(windows) => {
-            // This one has the web server that is part of Windows.
-            let hint = if pid == Some(4) {
-                ". If it's a website, stop it in IIS or in the program that runs it"
-            } else {
-                ""
+            let hint = match pid {
+                // This one has the web server that is part of Windows.
+                Some(4) => {
+                    ". If it's a website, stop it in IIS or in the program that runs it".to_string()
+                }
+                Some(pid) if service.contains("svchost") => format!(
+                    ". 'tasklist /svc /fi \"PID eq {pid}\"' shows which service it runs. If it's \
+                     iphlpsvc, there is a rule for this port in 'netsh interface portproxy show all'"
+                ),
+                _ => String::new(),
             };
             format!("In use by {service}, which is a part of Windows{hint}")
         }
@@ -147,6 +157,15 @@ fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
             "In use by {service}, or by another one of its pod. killport can't tell which one \
              it is, so stop the pod instead, for example with 'podman pod stop'"
         ),
+        KillError::Refused(Refusal::ForeignPort) => format!(
+            "In use by {service}, which got the port from a program of another user. That can be \
+             a trick to end it, so find out what it is before you use 'kill {}'",
+            pid.unwrap_or_default()
+        ),
+        KillError::Refused(Refusal::PossibleForwarder) => format!(
+            "In use by {service}, which could be what forwards the port to a container. \
+             If it isn't, use --mode process to kill it"
+        ),
         KillError::Failed { kind, message } => {
             add_hint(*kind, &format!("Failed to kill {service}: {message}"))
         }
@@ -166,14 +185,43 @@ fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
     }
 }
 
+/// Says which processes it can be, if the system doesn't show the right one. They come with
+/// their names and process IDs.
+fn name_candidates(candidates: &[(String, u32)]) -> String {
+    let Some((_, first)) = candidates.first() else {
+        return String::new();
+    };
+    let names = candidates
+        .iter()
+        .map(|(name, pid)| format!("'{name}' (PID {pid})"));
+    let names: Vec<String> = names.collect();
+    let names = names.join(" or ");
+    format!(": {names}. Use a command like 'taskkill /F /T /PID {first}' to end it")
+}
+
 /// Adds what to do if something isn't allowed.
 pub fn add_hint(kind: ErrorKind, message: &str) -> String {
-    let hint = match kind {
-        ErrorKind::PermissionDenied if cfg!(windows) => ". Try again as Administrator",
-        ErrorKind::PermissionDenied if !is_root() => ". Try again with sudo",
-        _ => "",
-    };
-    format!("{message}{hint}")
+    match kind {
+        ErrorKind::PermissionDenied if cfg!(windows) => {
+            format!("{message}. Try again as Administrator")
+        }
+        ErrorKind::PermissionDenied if !is_root() => {
+            format!("{message}. Try again with {}", sudo())
+        }
+        _ => message.to_string(),
+    }
+}
+
+/// The command that runs killport as root.
+fn sudo() -> String {
+    // On most Linux distributions, sudo only finds programs in the folders of the system, and
+    // not where Cargo, Homebrew or `install.sh` put them.
+    let path = std::env::current_exe().unwrap_or_default();
+    if cfg!(target_os = "linux") && !path.starts_with("/usr/bin") {
+        format!("sudo {}", path.display())
+    } else {
+        "sudo".to_string()
+    }
 }
 
 /// Whether the user is root. Windows doesn't have that.
@@ -279,10 +327,23 @@ fn table_line([port, protocol, r#type, pid, name]: [&str; 5]) -> String {
     format!("{port:<5}  {protocol:<8}  {type:<9}  {pid:<7}  {name}")
 }
 
+/// Converts all entries to a JSON array.
+fn to_json(entries: &[Entry]) -> io::Result<String> {
+    let json = serde_json::to_string_pretty(entries)?;
+    // JSON allows some characters that can do something to the terminal, but it's the same text
+    // without them.
+    let escape = |c: char| match c {
+        '\n' => "\n".to_string(),
+        c if c.is_control() => format!("\\u{:04x}", u32::from(c)),
+        c => c.to_string(),
+    };
+    Ok(json.chars().map(escape).collect())
+}
+
 /// Prints all entries as a JSON array.
 pub fn print_json(entries: &[Entry]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, entries)?;
+    write!(stdout, "{}", to_json(entries)?)?;
     writeln!(stdout)
 }
 
@@ -383,6 +444,35 @@ mod tests {
         assert_eq!(failed, "Failed to kill process 'node' (PID 42): No idea");
     }
 
+    #[test]
+    fn candidates_are_named() {
+        assert_eq!(name_candidates(&[]), "");
+        let one = ("python.exe".to_string(), 42);
+        let two = ("node.exe".to_string(), 43);
+        assert_eq!(
+            name_candidates(std::slice::from_ref(&one)),
+            ": 'python.exe' (PID 42). Use a command like 'taskkill /F /T /PID 42' to end it"
+        );
+        assert_eq!(
+            name_candidates(&[one, two]),
+            ": 'python.exe' (PID 42) or 'node.exe' (PID 43). Use a command like \
+             'taskkill /F /T /PID 42' to end it"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parts_of_windows_are_different() {
+        let explain = |name: &str, pid| {
+            let error = KillError::Refused(Refusal::System);
+            explain(&format!("process '{name}' (PID {pid})"), Some(pid), &error)
+        };
+        assert!(explain("System", 4).contains("IIS"));
+        assert!(explain("svchost.exe", 42).contains("'tasklist /svc /fi \"PID eq 42\"'"));
+        let lsass = "In use by process 'lsass.exe' (PID 42), which is a part of Windows";
+        assert_eq!(explain("lsass.exe", 42), lsass);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn systemd_of_a_user_is_different() {
@@ -458,6 +548,23 @@ mod tests {
     "error": "In use"
   }
 ]"#;
-        assert_eq!(serde_json::to_string_pretty(&entries).unwrap(), expected);
+        assert_eq!(to_json(&entries).unwrap(), expected);
+    }
+
+    #[test]
+    fn json_has_no_control_characters() {
+        let name = "a\x1b\u{7f}\u{9b}2J\n\"\\Größe\u{65e5}";
+        let entries = [Entry {
+            name: Some(name.to_string()),
+            ..entry(Status::Listening)
+        }];
+        let json = to_json(&entries).unwrap();
+        assert!(
+            json.contains(r#""name": "a\u001b\u007f\u009b2J\n\"\\Größe日","#),
+            "{json}"
+        );
+        assert!(!json.contains(|c: char| c.is_control() && c != '\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed[0]["name"], name);
     }
 }

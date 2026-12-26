@@ -26,16 +26,18 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
     for pid in pids {
         // This is empty for processes that exit in the meantime, and for those of other
         // users.
-        let files = open_files(pid as i32);
-        let listening: Vec<_> = sockets_of(pid as i32, &files)
-            .filter_map(|socket| listening_port(&socket).map(|port| (socket.psi.soi_so, port)))
-            .filter(|(_, (port, _))| is_wanted(*port))
-            .collect();
-        if listening.is_empty() {
-            continue;
-        }
-        if let Some(process) = find_process(pid) {
-            for (id, (port, protocol)) in listening {
+        let wanted_sockets = || -> Vec<_> {
+            sockets_of(pid as i32, &open_files(pid as i32))
+                .filter_map(|socket| listening_port(&socket).map(|port| (socket.psi.soi_so, port)))
+                .filter(|(_, (port, _))| is_wanted(*port))
+                .collect()
+        };
+        if !wanted_sockets().is_empty()
+            && let Some(process) = find_process(pid)
+        {
+            // It can have ended before this, and another process can have got its ID. So look
+            // again, now that it's clear which one it is.
+            for (id, (port, protocol)) in wanted_sockets() {
                 search.found(id, port, protocol, &process);
             }
         }
@@ -46,6 +48,14 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
 /// Whether this user can see which sockets the processes of all others have.
 pub(super) fn can_see_all_processes() -> bool {
     Uid::effective().is_root()
+}
+
+/// Whether a process runs as this user.
+pub(super) fn belongs_to(pid: u32, uid: u32) -> bool {
+    // Without this, it's gone.
+    pidinfo::<BSDInfo>(pid as i32, 1).map_or(true, |info| {
+        [info.pbi_uid, info.pbi_ruid, info.pbi_svuid].contains(&uid)
+    })
 }
 
 /// Lists the sockets that listen on the wanted ports, no matter who they belong to.

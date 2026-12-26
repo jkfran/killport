@@ -56,15 +56,18 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         return Ok(vec![]);
     }
 
-    let mut names = list_processes()?;
-    let mut processes = HashMap::new();
+    let listed = list_processes()?;
+    let mut described = HashMap::new();
+    let mut find_process = |pid| -> Option<Process> {
+        let process = described.entry(pid).or_insert_with(|| {
+            let process = listed.get(&pid)?;
+            Some(describe(pid, process.name.clone()))
+        });
+        process.clone()
+    };
     let mut sockets = vec![];
     for entry in entries {
-        let process = processes.entry(entry.pid).or_insert_with(|| {
-            let name = names.remove(&entry.pid)?;
-            Some(describe(entry.pid, name))
-        });
-        let process = process.clone();
+        let process = find_process(entry.pid);
         let socket = Socket {
             port: entry.port,
             protocol: entry.protocol,
@@ -75,6 +78,8 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
                 None => Owner::Hidden {
                     user: None,
                     needs_permission: false,
+                    candidates: find_heirs(&entry, &listed, &mut find_process),
+                    is_foreign: false,
                 },
             },
         };
@@ -84,6 +89,26 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         }
     }
     Ok(sockets)
+}
+
+/// Finds the processes that can have got a socket from the one that opened it. Development
+/// servers that restart themselves after a change work like that, such as Flask.
+fn find_heirs(
+    entry: &Entry,
+    listed: &HashMap<u32, ListedProcess>,
+    find_process: &mut impl FnMut(u32) -> Option<Process>,
+) -> Vec<Process> {
+    // If another process has got the ID, what it has started is newer than itself.
+    let successor = find_process(entry.pid).map_or(u64::MAX, |process| process.started);
+    let children = listed.iter().filter(|(_, child)| child.parent == entry.pid);
+    let children = children.filter_map(|(pid, _)| find_process(*pid));
+    // A child only gets the sockets that are already open.
+    let was_open = |child: &Process| child.started + SECOND >= entry.opened;
+    let mut heirs: Vec<Process> = children
+        .filter(|child| was_open(child) && child.started < successor)
+        .collect();
+    heirs.sort_by_key(|child| child.pid);
+    heirs
 }
 
 /// An entry of a table that Windows returns.
@@ -149,8 +174,6 @@ fn list_sockets() -> Result<Vec<Entry>> {
             parse_table(&table, Protocol::Tcp, Layout::TCP6)
         });
 
-        // Unlike on Linux and macOS, this includes sockets that are connected to a peer,
-        // because Windows doesn't tell which UDP sockets are.
         let table = read_table(|buffer, size| {
             // SAFETY: `size` is the size of the buffer.
             unsafe {
@@ -203,6 +226,8 @@ struct Layout {
     port: usize,
     pid: usize,
     opened: usize,
+    /// Only UDP has flags.
+    flags: Option<usize>,
 }
 
 impl Layout {
@@ -212,6 +237,7 @@ impl Layout {
         port: offset_of!(MIB_TCPROW_OWNER_MODULE, dwLocalPort),
         pid: offset_of!(MIB_TCPROW_OWNER_MODULE, dwOwningPid),
         opened: offset_of!(MIB_TCPROW_OWNER_MODULE, liCreateTimestamp),
+        flags: None,
     };
     const TCP6: Self = Self {
         rows: offset_of!(MIB_TCP6TABLE_OWNER_MODULE, table),
@@ -219,6 +245,7 @@ impl Layout {
         port: offset_of!(MIB_TCP6ROW_OWNER_MODULE, dwLocalPort),
         pid: offset_of!(MIB_TCP6ROW_OWNER_MODULE, dwOwningPid),
         opened: offset_of!(MIB_TCP6ROW_OWNER_MODULE, liCreateTimestamp),
+        flags: None,
     };
     const UDP4: Self = Self {
         rows: offset_of!(MIB_UDPTABLE_OWNER_MODULE, table),
@@ -226,6 +253,7 @@ impl Layout {
         port: offset_of!(MIB_UDPROW_OWNER_MODULE, dwLocalPort),
         pid: offset_of!(MIB_UDPROW_OWNER_MODULE, dwOwningPid),
         opened: offset_of!(MIB_UDPROW_OWNER_MODULE, liCreateTimestamp),
+        flags: Some(offset_of!(MIB_UDPROW_OWNER_MODULE, Anonymous)),
     };
     const UDP6: Self = Self {
         rows: offset_of!(MIB_UDP6TABLE_OWNER_MODULE, table),
@@ -233,6 +261,7 @@ impl Layout {
         port: offset_of!(MIB_UDP6ROW_OWNER_MODULE, dwLocalPort),
         pid: offset_of!(MIB_UDP6ROW_OWNER_MODULE, dwOwningPid),
         opened: offset_of!(MIB_UDP6ROW_OWNER_MODULE, liCreateTimestamp),
+        flags: Some(offset_of!(MIB_UDP6ROW_OWNER_MODULE, Anonymous)),
     };
 }
 
@@ -250,7 +279,15 @@ fn parse_table(table: &[u8], protocol: Protocol, layout: Layout) -> Vec<Entry> {
     let count = number(table, 0).unwrap_or_default() as usize;
     let rows = table.get(layout.rows..).unwrap_or_default();
     let entries = rows.chunks_exact(layout.row_size).take(count);
+    // Windows doesn't tell which UDP sockets are connected to a peer. But it does tell whether a
+    // program has asked for this port, which clients don't do.
+    const SPECIFIC_PORT_BIND: u32 = 1;
+    let is_client = |row: &[u8]| {
+        let flags = layout.flags.and_then(|offset| number(row, offset));
+        flags.is_some_and(|flags| flags & SPECIFIC_PORT_BIND == 0)
+    };
     entries
+        .filter(|row| !is_client(row))
         .filter_map(|row| {
             Some(Entry {
                 // The first two bytes are the port, in the order that networks use.
@@ -361,25 +398,36 @@ impl Drop for DebugPrivilege {
     }
 }
 
-/// Lists the names of all processes with their IDs.
-fn list_processes() -> Result<HashMap<u32, String>> {
+/// What Windows tells about all processes.
+struct ListedProcess {
+    name: String,
+    /// The process that started it. If that one has ended, another process can have got its ID.
+    parent: u32,
+}
+
+/// Lists all processes with their IDs.
+fn list_processes() -> Result<HashMap<u32, ListedProcess>> {
     // SAFETY: this has no requirements.
     let list = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut names = HashMap::new();
+    let mut processes = HashMap::new();
     // SAFETY: the entry says how large it is.
     let mut is_valid = unsafe { Process32FirstW(list.0, &mut entry) } != FALSE;
     while is_valid {
         let name = entry.szExeFile.iter().copied().take_while(|c| *c != 0);
         let name: Vec<u16> = name.collect();
-        names.insert(entry.th32ProcessID, String::from_utf16_lossy(&name));
+        let process = ListedProcess {
+            name: String::from_utf16_lossy(&name),
+            parent: entry.th32ParentProcessID,
+        };
+        processes.insert(entry.th32ProcessID, process);
         // SAFETY: as above.
         is_valid = unsafe { Process32NextW(list.0, &mut entry) } != FALSE;
     }
-    Ok(names)
+    Ok(processes)
 }
 
 fn describe(pid: u32, name: String) -> Process {
@@ -440,9 +488,10 @@ pub(super) fn is_running(process: &Process) -> bool {
             is_running && is_handle_of(&handle, process)
         }
         // This isn't allowed for every process. It's also an error if there is none.
-        Err(_) => {
-            list_processes().is_ok_and(|names| names.get(&process.pid) == Some(&process.name))
-        }
+        Err(_) => list_processes().is_ok_and(|listed| {
+            let same = listed.get(&process.pid);
+            same.is_some_and(|other| other.name == process.name)
+        }),
     }
 }
 
@@ -548,8 +597,10 @@ mod tests {
         let mut ping = Command::new("ping");
         let child = ping.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
         let child = child.spawn().unwrap();
-        let names = list_processes().unwrap();
-        let process = describe(child.id(), names[&child.id()].clone());
+        let listed = list_processes().unwrap();
+        let process = &listed[&child.id()];
+        assert_eq!(process.parent, std::process::id());
+        let process = describe(child.id(), process.name.clone());
         (child, process)
     }
 
@@ -614,7 +665,7 @@ mod tests {
     fn windows_itself_is_recognized() {
         // Windows restarts or crashes without these.
         let is_administrator = DebugPrivilege::turn_on().is_some();
-        for (pid, name) in list_processes().unwrap() {
+        for (pid, ListedProcess { name, .. }) in list_processes().unwrap() {
             let is_part_of_windows = match name.as_str() {
                 "lsass.exe" => true,
                 // Windows doesn't tell others that this one is critical. They can't end it.
@@ -634,7 +685,8 @@ mod tests {
     fn some_processes_are_out_of_reach() {
         // Windows doesn't let anyone end this one. The test only opens it.
         let mut processes = list_processes().unwrap().into_iter();
-        let (pid, name) = processes.find(|(_, name)| name == "csrss.exe").unwrap();
+        let csrss = processes.find(|(_, process)| process.name == "csrss.exe");
+        let (pid, ListedProcess { name, .. }) = csrss.unwrap();
         let handle = Handle::open_process(pid, PROCESS_TERMINATE);
         let error = handle.err().unwrap();
         let process = describe(pid, name);
@@ -669,8 +721,8 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         let entries = list_sockets().unwrap();
         let entry = entries.iter().find(|entry| entry.port == port).unwrap();
-        let names = list_processes().unwrap();
-        let this = describe(entry.pid, names[&entry.pid].clone());
+        let listed = list_processes().unwrap();
+        let this = describe(entry.pid, listed[&entry.pid].name.clone());
         assert_eq!(this.pid, std::process::id());
         let now = now();
         assert!(entry.can_belong_to(&this, now), "{entry:?} {this:?}");
@@ -695,7 +747,7 @@ mod tests {
             }
             .can_belong_to(&this, now)
         );
-        let system = describe(SYSTEM_PID, names[&SYSTEM_PID].clone());
+        let system = describe(SYSTEM_PID, listed[&SYSTEM_PID].name.clone());
         assert!(
             Entry {
                 opened: 1,
@@ -703,6 +755,44 @@ mod tests {
             }
             .can_belong_to(&system, now)
         );
+    }
+
+    #[test]
+    fn heirs_are_found() {
+        let entry = Entry {
+            port: 5000,
+            protocol: Protocol::Tcp,
+            pid: 42,
+            opened: 100 * SECOND,
+        };
+        // The ID of a process, the one of its parent, and when it was started.
+        let heirs = |processes: &[(u32, u32, u64)]| -> Vec<u32> {
+            let listed = processes.iter().map(|(pid, parent, _)| {
+                let name = "python.exe".to_string();
+                let parent = *parent;
+                (*pid, ListedProcess { name, parent })
+            });
+            let mut find_process = |pid| {
+                let process = processes.iter().find(|process| process.0 == pid)?;
+                Some(Process {
+                    pid,
+                    name: "python.exe".to_string(),
+                    started: process.2 * SECOND,
+                    role: Role::Program,
+                })
+            };
+            let heirs = find_heirs(&entry, &listed.collect(), &mut find_process);
+            heirs.into_iter().map(|heir| heir.pid).collect()
+        };
+        // These were started by another process, or before the socket was opened. The times
+        // aren't exact.
+        let others = [(50, 1, 101), (51, 42, 98)];
+        assert_eq!(heirs(&others), [0; 0]);
+        let children = [(53, 42, 101), (52, 42, 99)];
+        assert_eq!(heirs(&[&others[..], &children].concat()), [52, 53]);
+        // Another process has the ID now, and has started one itself.
+        let successor = [(42, 1, 200), (54, 42, 201)];
+        assert_eq!(heirs(&[&children[..], &successor].concat()), [52, 53]);
     }
 
     #[test]
@@ -743,7 +833,7 @@ mod tests {
     #[test]
     fn tables_can_be_parsed() {
         // Each row is a number for each field, and the port is in the order of networks. The
-        // time consists of two numbers, and it's followed by 32 or 34 numbers that don't matter.
+        // time consists of two numbers. The last 32 numbers, or 33 for UDP, don't matter.
         let table = |rows: &[&[u32]], count: u32, rest: usize| -> Vec<u8> {
             let mut numbers = vec![count, 0];
             for row in rows {
@@ -784,15 +874,32 @@ mod tests {
             parse_table(&table(&[&row], 1, 32), Protocol::Tcp, Layout::TCP6),
             [entry(443, Protocol::Tcp, 7, 5)]
         );
-        // There is a gap in front of the time.
-        let row = [0, port(5353), 8, 0, 5, 0];
-        assert_eq!(
-            parse_table(&table(&[&row], 1, 34), Protocol::Udp, Layout::UDP4),
-            [entry(5353, Protocol::Udp, 8, 5)]
+        // There is a gap in front of the time. The flags are behind it, and the last one says
+        // that this isn't a client.
+        let udp4 = table(
+            &[
+                &[0, port(5353), 8, 0, 5, 0, 1],
+                &[0, port(50001), 8, 0, 5, 0, 0],
+                &[0, port(50002), 8, 0, 5, 0, 2],
+                &[0, port(67), 8, 0, 5, 0, 3],
+            ],
+            4,
+            33,
         );
-        let row = [0, 0, 0, 0, 0, port(53), 9, 0, 5, 0];
         assert_eq!(
-            parse_table(&table(&[&row], 1, 34), Protocol::Udp, Layout::UDP6),
+            parse_table(&udp4, Protocol::Udp, Layout::UDP4),
+            [5353, 67].map(|port| entry(port, Protocol::Udp, 8, 5))
+        );
+        let udp6 = table(
+            &[
+                &[0, 0, 0, 0, 0, port(50001), 9, 0, 5, 0, 0],
+                &[0, 0, 0, 0, 0, port(53), 9, 0, 5, 0, 1],
+            ],
+            2,
+            33,
+        );
+        assert_eq!(
+            parse_table(&udp6, Protocol::Udp, Layout::UDP6),
             [entry(53, Protocol::Udp, 9, 5)]
         );
 

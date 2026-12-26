@@ -83,34 +83,48 @@ jobs:
           key: test-${{ matrix.os }}-${{ matrix.rust }}
       - name: Run the tests
         run: cargo test
+      - name: Run them without the support for containers
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: cargo test --no-default-features --features cli
       - name: Run the tests that need sudo, or an administrator
         run: cargo test --test permissions -- --ignored --show-output
       # The other container tests need Linux. They have a job of their own.
       - name: Run the test with Docker on Windows
         if: matrix.os == 'windows-latest' && matrix.rust == 'stable'
+        shell: pwsh
         run: |
           Start-Service docker
-          cargo test --test containers windows -- --ignored --show-output
+          cargo test --test containers windows -- --ignored --show-output | Tee-Object -Variable output
+          if ($LASTEXITCODE -eq 0 -and -not ($output -match 'ok. 1 passed')) { throw 'The test is missing' }
 
   # ──────────────────────────────────────────────
-  # Job 4: Tests on a static build, which is what the Linux downloads are
+  # Job 4: Tests on static builds, which is what the Linux downloads are. Most
+  # downloads are the one for ARM.
   # ──────────────────────────────────────────────
   test-static:
-    name: Test (static Linux build)
-    runs-on: ubuntu-latest
+    name: Test (static Linux build, ${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-latest
+          - arch: aarch64
+            os: ubuntu-24.04-arm
     env:
-      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
+      CARGO_BUILD_TARGET: ${{ matrix.arch }}-unknown-linux-musl
       RUSTFLAGS: -C linker=rust-lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.arch }}-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: test-static
+          key: test-static-${{ matrix.arch }}
       - run: cargo test
 
   # ──────────────────────────────────────────────
@@ -145,7 +159,8 @@ jobs:
           export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
           docker version
           docker pull nginx:alpine
-          cargo test --test containers -- --ignored --show-output
+          # One of the other tests also needs a computer without Docker.
+          cargo test --test containers -- --include-ignored --show-output
 
   # ──────────────────────────────────────────────
   # Job 6: Code Coverage — the summary of the run shows the result
@@ -284,6 +299,14 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
       - name: Package
         run: scripts/package.sh ${{ matrix.target }} ${{ matrix.name }}
+      - name: Check who owns the files in the package
+        run: |
+          files=$(tar --numeric-owner -tvf killport-${{ matrix.name }}.tar.gz)
+          # The two kinds of tar show the user and the group as "0/0" or "0 0".
+          if grep -vE '^[^ ]+ +(0/0|[0-9]+ +0 +0) ' <<< "$files"; then
+            echo "::error::These files should belong to root"
+            exit 1
+          fi
       - name: Test on an old Linux
         if: matrix.platform
         run: |
@@ -359,10 +382,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.88"
+          targets: aarch64-apple-darwin, x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
       - run: cargo check --all-targets --locked
+      # Some dependencies are only used on these systems.
+      - run: cargo check --all-targets --locked --target aarch64-apple-darwin
+      - run: cargo check --all-targets --locked --target x86_64-pc-windows-msvc
 
   # ──────────────────────────────────────────────
   # Job 12: Aggregate gate — the single required status check.

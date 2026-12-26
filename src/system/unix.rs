@@ -1,13 +1,13 @@
 //! What Linux and macOS have in common.
 
-use super::platform::{can_see_all_processes, is_running};
-use super::{Owner, Process, Protocol, Socket, not_supported};
+use super::platform::{belongs_to, can_see_all_processes, is_running};
+use super::{Owner, Process, Protocol, Role, Socket, not_supported};
 use crate::Signal;
 use log::info;
 use nix::errno::Errno;
 use nix::sys::signal::{Signal as SystemSignal, kill};
 use nix::unistd::{Pid, Uid, User};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind, Result};
 
 /// A socket that listens on a port. The system tells everyone about all of them, but not
@@ -16,38 +16,30 @@ use std::io::{Error, ErrorKind, Result};
 pub(super) struct SystemSocket {
     pub port: u16,
     pub protocol: Protocol,
-    /// The ID of the user that it belongs to.
+    /// The ID of the user who has opened it.
     pub uid: u32,
 }
 
 /// Matches the sockets of the system with the processes that they belong to.
 pub(super) struct Search {
-    found: Vec<Socket>,
-    /// The sockets that weren't seen in any process yet, with their IDs.
-    unseen: HashMap<u64, SystemSocket>,
+    /// The sockets that the system knows about, with their IDs.
+    listed: HashMap<u64, SystemSocket>,
+    /// The sockets that a process has, with their IDs.
+    found: Vec<(u64, u16, Protocol, Process)>,
 }
 
 impl Search {
     /// Starts with the sockets that the system knows about, and their IDs.
     pub fn new(sockets: HashMap<u64, SystemSocket>) -> Self {
         Self {
+            listed: sockets,
             found: vec![],
-            unseen: sockets,
         }
     }
 
-    /// Writes down that a socket belongs to `process`.
+    /// Writes down that `process` has a socket.
     pub fn found(&mut self, id: u64, port: u16, protocol: Protocol, process: &Process) {
-        self.unseen.remove(&id);
-        let socket = Socket {
-            port,
-            protocol,
-            owner: Owner::Process(process.clone()),
-        };
-        // Many programs have a socket for IPv4 and another one for IPv6.
-        if !self.found.contains(&socket) {
-            self.found.push(socket);
-        }
+        self.found.push((id, port, protocol, process.clone()));
     }
 
     /// Returns all sockets. `look_again` lists the ones that the system knows about now.
@@ -55,32 +47,59 @@ impl Search {
         mut self,
         look_again: impl FnOnce() -> Result<HashMap<u64, SystemSocket>>,
     ) -> Result<Vec<Socket>> {
-        if !self.unseen.is_empty() {
-            // They may have been closed during the search.
-            let current = look_again()?;
-            self.unseen.retain(|id, _| current.contains_key(id));
+        let ids: HashSet<u64> = self.found.iter().map(|(id, ..)| *id).collect();
+        let is_clear = self.listed.len() == ids.len();
+        if !(is_clear && ids.iter().all(|id| self.listed.contains_key(id))) {
+            // Some may have been opened or closed during the search.
+            let mut current = look_again()?;
+            self.listed
+                .retain(|id, _| ids.contains(id) || current.contains_key(id));
+            current.retain(|id, _| ids.contains(id));
+            self.listed.extend(current);
         }
-        for socket in self.unseen.into_values() {
+
+        let mut sockets = vec![];
+        for (id, port, protocol, mut process) in self.found {
+            // Root can give its sockets to whomever it wants to.
+            let user = self.listed.get(&id).map(|socket| socket.uid);
+            if user.is_some_and(|user| user != 0 && !belongs_to(process.pid, user)) {
+                process.role = Role::Stranger;
+            }
+            let socket = Socket {
+                port,
+                protocol,
+                owner: Owner::Process(process),
+            };
+            // Many programs have a socket for IPv4 and another one for IPv6.
+            if !sockets.contains(&socket) {
+                sockets.push(socket);
+            }
+        }
+        let unseen = self.listed.into_iter().filter(|(id, _)| !ids.contains(id));
+        for (_, socket) in unseen {
             let uid = Uid::from_raw(socket.uid);
             let user = User::from_uid(uid).ok().flatten();
             let user = user.map_or_else(|| uid.to_string(), |user| user.name);
             let needs_permission = !can_see_all_processes();
             // Root can always see its own processes. So if this socket was opened by root, a
             // process of another user has got it from there.
-            let is_inherited = needs_permission && uid.is_root() && Uid::effective().is_root();
+            let own_uid = Uid::effective();
+            let is_inherited = needs_permission && uid.is_root() && own_uid.is_root();
             let socket = Socket {
                 port: socket.port,
                 protocol: socket.protocol,
                 owner: Owner::Hidden {
                     user: (!is_inherited).then_some(user),
                     needs_permission,
+                    candidates: vec![],
+                    is_foreign: !own_uid.is_root() && !uid.is_root() && uid != own_uid,
                 },
             };
-            if !self.found.contains(&socket) {
-                self.found.push(socket);
+            if !sockets.contains(&socket) {
+                sockets.push(socket);
             }
         }
-        Ok(self.found)
+        Ok(sockets)
     }
 }
 
@@ -126,14 +145,22 @@ fn send(process: &Process, signal: Signal, is_dry_run: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::system::Role;
     use crate::system::platform::find_process;
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Child, Command};
     use std::thread::sleep;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    /// Waits for something that takes a moment, but not forever.
+    pub fn wait_until(is_done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !is_done() {
+            assert!(started.elapsed().as_secs() < 10, "It doesn't happen");
+            sleep(Duration::from_millis(10));
+        }
+    }
 
     /// Starts a program that does nothing for a minute.
     fn start() -> (Child, Process) {
@@ -162,8 +189,7 @@ mod tests {
 
         signal(&process, Signal::KILL).unwrap();
         // The system still knows the process until its parent, this test, collects it.
-        sleep(Duration::from_millis(200));
-        assert!(!is_running(&process));
+        wait_until(|| !is_running(&process));
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(9));
 
@@ -227,29 +253,36 @@ mod tests {
         check_signal(&made_up(1 << 30), Signal::HUP).unwrap();
     }
 
-    #[test]
-    fn sockets_without_a_process_are_reported() {
-        let on_port = |port| SystemSocket {
+    fn socket(port: u16, uid: u32) -> SystemSocket {
+        SystemSocket {
             port,
             protocol: Protocol::Tcp,
-            uid: 4_000_000,
-        };
+            uid,
+        }
+    }
+
+    #[test]
+    fn sockets_without_a_process_are_reported() {
+        let on_port = |port| socket(port, 4_000_000);
         let known = [(1, on_port(80)), (2, on_port(81)), (3, on_port(82))];
         let mut search = Search::new(HashMap::from(known));
         // The program has two sockets on this port.
-        search.found(1, 80, Protocol::Tcp, &made_up(42));
-        search.found(9, 80, Protocol::Tcp, &made_up(42));
+        let program = made_up(1 << 30);
+        search.found(1, 80, Protocol::Tcp, &program);
+        search.found(9, 80, Protocol::Tcp, &program);
         // The third socket was closed during the search, and the fourth one is new.
         let later = HashMap::from([(2, on_port(81)), (4, on_port(83))]);
 
         let found = search.finish(|| Ok(later)).unwrap();
         let expected = [
-            (80, Owner::Process(made_up(42))),
+            (80, Owner::Process(program)),
             (
                 81,
                 Owner::Hidden {
                     user: Some("4000000".to_string()),
                     needs_permission: !can_see_all_processes(),
+                    candidates: vec![],
+                    is_foreign: !Uid::effective().is_root(),
                 },
             ),
         ];
@@ -261,5 +294,44 @@ mod tests {
                 owner,
             })
         );
+    }
+
+    #[test]
+    fn sockets_of_other_users_are_recognized() {
+        let program = find_process(std::process::id()).unwrap();
+        let own = Uid::effective().as_raw();
+        let roles = |listed: &[(u64, u32)], later: &[(u64, u32)]| -> Vec<Role> {
+            let list = |sockets: &[(u64, u32)]| {
+                let sockets = sockets.iter().map(|(id, uid)| (*id, socket(80, *uid)));
+                sockets.collect::<HashMap<_, _>>()
+            };
+            let mut search = Search::new(list(listed));
+            for id in [1, 2] {
+                search.found(id, 80, Protocol::Tcp, &program);
+            }
+            let found = search.finish(|| Ok(list(later))).unwrap();
+            let roles = found.into_iter().map(|socket| match socket.owner {
+                Owner::Process(process) => process.role,
+                Owner::Hidden { .. } => panic!("Process {} is visible", program.pid),
+            });
+            roles.collect()
+        };
+        let stranger = 4_000_000;
+        assert_eq!(roles(&[(1, own), (2, 0)], &[]), [Role::Program]);
+        assert_eq!(
+            roles(&[(1, stranger), (2, stranger)], &[]),
+            [Role::Stranger]
+        );
+        assert_eq!(
+            roles(&[(1, own), (2, stranger)], &[]),
+            [Role::Program, Role::Stranger]
+        );
+        // These were opened after the system has listed the others.
+        assert_eq!(
+            roles(&[(1, own)], &[(1, own), (2, stranger)]),
+            [Role::Program, Role::Stranger]
+        );
+        // A sandbox can forbid to list them.
+        assert_eq!(roles(&[], &[]), [Role::Program]);
     }
 }

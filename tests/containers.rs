@@ -112,8 +112,14 @@ impl Drop for Container {
 fn a_container_is_killed() {
     let port = free_port();
     let publish = format!("{port}:80");
-    for option in ["", "--mode container", "--signal SIGTERM", "--graceful"] {
-        let container = Container::start(port, &["--publish", &publish]).wait_for(port);
+    for (option, remove) in [
+        ("", "--rm"),
+        ("--mode container", "--rm=false"),
+        ("--signal SIGTERM", "--rm=false"),
+        // Docker removes it as soon as it stops.
+        ("--graceful", "--rm"),
+    ] {
+        let container = Container::start(port, &["--publish", &publish, remove]).wait_for(port);
         let service = container.service();
 
         // The process that forwards the port isn't mentioned.
@@ -247,12 +253,15 @@ fn every_port_leads_to_the_container() {
 #[test]
 #[ignore = "needs Docker"]
 fn graceful_uses_the_signal_of_the_container() {
-    // The image of nginx says that a SIGQUIT is the right one. It ends without an error then.
+    // The exit code shows which one it was.
     let port = free_port();
-    let container = Container::start(port, &["--publish", &format!("{port}:80")]).wait_for(port);
+    let script = "trap 'exit 7' USR1; trap 'exit 8' TERM; nginx; while true; do sleep 0.1; done";
+    let publish = format!("{port}:80");
+    let options = ["--publish", &publish, "--stop-signal", "SIGUSR1"];
+    let container = Container::with_command(port, &options, &["sh", "-c", script]).wait_for(port);
     let output = killport(format!("{port} --graceful"));
     assert_eq!(output.code, Some(0), "{output:?}");
-    assert_eq!(container.inspect("{{.State.ExitCode}}"), "0");
+    assert_eq!(container.inspect("{{.State.ExitCode}}"), "7");
 }
 
 #[test]
@@ -283,8 +292,11 @@ fn a_container_can_ignore_a_signal() {
 #[test]
 #[ignore = "needs Docker"]
 fn a_container_does_not_come_back() {
+    // It would if it had failed. With "always", Docker would also start it later if this test
+    // gets interrupted.
     let port = free_port();
-    let options = ["--restart", "always", "--publish", &format!("{port}:80")];
+    let publish = format!("{port}:80");
+    let options = ["--restart", "on-failure:3", "--publish", &publish];
     let container = Container::start(port, &options).wait_for(port);
     let output = killport(port);
     assert_eq!(output.code, Some(0), "{output:?}");
@@ -721,6 +733,31 @@ fn docker_can_give_strange_answers() {
 
 #[cfg(unix)]
 #[test]
+fn the_answers_of_docker_stay_private() {
+    let port = free_port();
+    let published =
+        json!([{"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": port, "Type": "tcp"}]);
+    let mut container = describe("shop", "", &published);
+    container["Labels"] = json!({"password": "secret"});
+    let folder = tempfile::tempdir().unwrap();
+    let list = json!([container]);
+    let host = fake_docker(&folder.path().join("docker.sock"), move |_| {
+        Some(list.clone())
+    });
+    for option in ["-vvv", "--no-fail"] {
+        // If the tests run in a container, the other modes ignore those of Docker.
+        let arguments = format!("{port} --dry-run --mode container {option}");
+        let output = killport_with(arguments, |command| {
+            // Developers can have this setting for their own programs.
+            command.env("DOCKER_HOST", &host).env("RUST_LOG", "debug");
+        });
+        assert!(output.stdout.contains("container 'shop'"), "{output:?}");
+        assert!(!output.stderr.contains("secret"), "{output:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn podman_is_found_without_a_setting() {
     if is_docker_running() {
         eprintln!("skipping: killport would use the default Docker");
@@ -765,14 +802,22 @@ fn the_socket_can_be_out_of_reach() {
     let socket = folder.path().join("docker.sock");
     let _listener = open(|| UnixListener::bind(&socket).unwrap());
     fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o000)).unwrap();
-    let output = killport_with(format!("{} --mode container", free_port()), |command| {
-        command.env("DOCKER_HOST", format!("unix://{}", socket.display()));
+    let port = free_port();
+    let [any, container] = ["auto", "container"].map(|mode| {
+        killport_with(format!("{port} --mode {mode}"), |command| {
+            command.env("DOCKER_HOST", format!("unix://{}", socket.display()));
+        })
     });
     fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    output.assert(
+    // It's normal that not everyone may use Docker.
+    any.assert(2, &format!("No service found using port {port}\n"), "");
+    container.assert(
         1,
         "",
-        "You don't have permission to use Docker. Try again with sudo\n",
+        &format!(
+            "You don't have permission to use Docker. Try again with {}\n",
+            common::sudo()
+        ),
     );
 }
 

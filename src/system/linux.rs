@@ -4,8 +4,8 @@ use super::unix::{Search, SystemSocket};
 use super::{Process, Protocol, Role, Socket, role_of_program};
 use nix::unistd::Uid;
 use std::collections::HashMap;
-use std::fs;
-use std::io::{Error, ErrorKind, Result};
+use std::fs::{self, File};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::path::PathBuf;
 
 pub(super) use super::unix::{check_signal, signal};
@@ -23,22 +23,26 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
     check_process_ids()?;
 
     let mut search = Search::new(sockets.clone());
-    let mut found = |pid, ids: &[u64]| {
-        if let Some(process) = find_process(pid) {
-            for id in ids {
-                search.found(*id, sockets[id].port, sockets[id].protocol, &process);
-            }
+    let mut found = |process: &Process, ids: &[u64]| {
+        for id in ids {
+            search.found(*id, sockets[id].port, sockets[id].protocol, process);
         }
+    };
+    // Nothing is found for processes that exit in the meantime, or that this user isn't
+    // allowed to look at.
+    let wanted_ids = |pid| -> Vec<u64> {
+        let ids = socket_ids(pid).filter(|id| sockets.contains_key(id));
+        ids.collect()
     };
     let mut owners = HashMap::new();
     for pid in list_processes()? {
-        // Nothing is found for processes that exit in the meantime, or that this user
-        // isn't allowed to look at.
-        let ids: Vec<u64> = socket_ids(pid)
-            .filter(|id| sockets.contains_key(id))
-            .collect();
-        if !ids.is_empty() {
-            found(pid, &ids);
+        if !wanted_ids(pid).is_empty()
+            && let Some(process) = find_process(pid)
+        {
+            // It can have ended before this, and another process can have got its ID. So look
+            // again, now that it's clear which one it is.
+            let ids = wanted_ids(pid);
+            found(&process, &ids);
             owners.insert(pid, ids);
         }
     }
@@ -46,11 +50,13 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
     // Servers such as nginx have workers that run as another user, and use the same sockets.
     if Uid::effective().is_root() && !can_see_all_processes() {
         for pid in list_processes()? {
-            let parent = Status::read(pid).and_then(|status| status.forked_from());
-            if let Some(ids) = parent.and_then(|parent| owners.get(&parent))
+            if let Some(status) = Status::read(pid)
+                && let Some(ids) = status.forked_from().and_then(|parent| owners.get(&parent))
                 && is_out_of_sight(pid)
+                && let Some(process) = find_process(pid)
+                && process.started == status.started
             {
-                found(pid, ids);
+                found(&process, ids);
             }
         }
     }
@@ -72,24 +78,25 @@ fn list_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<HashMap<u64, SystemSo
         ("udp", Protocol::Udp),
         ("udp6", Protocol::Udp),
     ] {
-        let path = format!("/proc/net/{table}");
-        let table = match fs::read_to_string(&path) {
-            Ok(table) => table,
-            // It doesn't exist if IPv6 is turned off.
-            Err(e) if e.kind() == ErrorKind::NotFound && path.ends_with('6') => continue,
-            Err(e) => {
-                return Err(Error::new(
-                    e.kind(),
-                    format!("Can't find out which ports are in use, because of {path}: {e}"),
-                ));
-            }
-        };
+        let table = read_table(&format!("/proc/net/{table}"))?;
         let listening = table
             .lines()
             .filter_map(|line| parse_socket(line, protocol));
         sockets.extend(listening.filter(|(_, socket)| is_wanted(socket.port)));
     }
     Ok(sockets)
+}
+
+/// Reads a table in `/proc/net`.
+fn read_table(path: &str) -> Result<String> {
+    fs::read_to_string(path).or_else(|e| match e.kind() {
+        // It doesn't exist if IPv6 is turned off.
+        ErrorKind::NotFound if path.ends_with('6') => Ok(String::new()),
+        kind => Err(Error::new(
+            kind,
+            format!("Can't find out which ports are in use, because of {path}: {e}"),
+        )),
+    })
 }
 
 /// Reads a line of a table in `/proc/net`. Returns the inode and the socket if it listens.
@@ -172,6 +179,35 @@ pub(super) fn can_see_all_processes() -> bool {
     mask.is_some_and(|mask| mask & (1 << CAP_SYS_PTRACE) != 0)
 }
 
+/// Whether a process runs as this user, or in a container of this user.
+pub(super) fn belongs_to(pid: u32, uid: u32) -> bool {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let mut lines = status.lines();
+    let Some(users) = lines.find_map(|line| line.strip_prefix("Uid:")) else {
+        // It's gone.
+        return true;
+    };
+    // Rootless containers have a user namespace. There, the user is root, and all others stand
+    // for numbers that nobody else uses.
+    let map = |pid: &str| fs::read_to_string(format!("/proc/{pid}/uid_map")).unwrap_or_default();
+    let namespace = map(&pid.to_string());
+    users.split_whitespace().any(|user| user.parse() == Ok(uid))
+        || (namespace != map("self") && is_mapped(&namespace, uid))
+}
+
+/// Whether a user is somebody else in a user namespace. `map` has one line for each range of
+/// users: the first one inside of the namespace, the same one outside, and the number of users.
+fn is_mapped(map: &str, uid: u32) -> bool {
+    map.lines().any(|line| {
+        let numbers = line.split_whitespace().map(str::parse);
+        let numbers: Vec<u32> = numbers.map_while(|number| number.ok()).collect();
+        let [inside, outside, count] = numbers[..] else {
+            return false;
+        };
+        inside != outside && uid >= outside && uid - outside < count
+    })
+}
+
 /// Returns details about a process, or `None` if it's gone.
 pub(super) fn find_process(pid: u32) -> Option<Process> {
     let status = Status::read(pid)?;
@@ -183,12 +219,16 @@ pub(super) fn find_process(pid: u32) -> Option<Process> {
         None => status.name,
     };
 
-    // Lima can forward all ports of a virtual machine with a single SSH connection. Its
-    // title is "ssh: /home/me/.lima/default/ssh.sock [mux]".
-    let is_ssh_of_lima = name == "ssh"
-        && command_line(pid)
-            .is_some_and(|title| title.starts_with("ssh: ") && title.contains("/ssh.sock"));
-    let role = if is_ssh_of_lima {
+    let title = || command_line(pid).unwrap_or_default();
+    let is_forwarder = match name.as_str() {
+        // Lima can forward all ports of a virtual machine with a single SSH connection. Its
+        // title is "ssh: /home/me/.lima/default/ssh.sock [mux]".
+        "ssh" => title().starts_with("ssh: ") && title().contains("/ssh.sock"),
+        // Later versions of Podman have a program for that.
+        "podman" => title().starts_with("containers-rootlessport"),
+        _ => false,
+    };
+    let role = if is_forwarder {
         Role::ContainerRuntime
     } else {
         role_of_program(&name)
@@ -203,7 +243,11 @@ pub(super) fn find_process(pid: u32) -> Option<Process> {
 
 /// Returns the command that a process was started with.
 pub(crate) fn command_line(pid: u32) -> Option<String> {
-    let arguments = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    // A program can replace it with something that is larger than the memory.
+    const LIMIT: u64 = 64 * 1024;
+    let file = File::open(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut arguments = vec![];
+    file.take(LIMIT).read_to_end(&mut arguments).ok()?;
     let arguments = String::from_utf8_lossy(&arguments);
     Some(arguments.trim_end_matches('\0').replace('\0', " "))
 }
@@ -270,10 +314,19 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::unix::tests::wait_until;
     use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::thread::sleep;
-    use std::time::{Duration, Instant};
+
+    #[test]
+    fn ipv6_can_be_turned_off() {
+        assert_eq!(read_table("/proc/net/no-such-table6").unwrap(), "");
+        let error = read_table("/proc/net/no-such-table").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        let message = "Can't find out which ports are in use, because of /proc/net/no-such-table";
+        assert!(error.to_string().starts_with(message), "{error}");
+    }
 
     #[test]
     fn listening_sockets_are_recognized() {
@@ -316,6 +369,43 @@ mod tests {
     }
 
     #[test]
+    fn users_of_containers_are_recognized() {
+        // This is what Podman sets up for the user with the ID 1000.
+        let podman = "         0       1000          1\n         1     100000      65536\n";
+        for uid in [1000, 100_000, 165_535] {
+            assert!(is_mapped(podman, uid), "{uid}");
+        }
+        for uid in [0, 1, 999, 1001, 65_534, 99_999, 165_536, u32::MAX] {
+            assert!(!is_mapped(podman, uid), "{uid}");
+        }
+        // The system itself, and services that systemd only lets see some users.
+        for map in ["0 0 4294967295", "0 0 1\n107 107 1", "", "0 1000", "a b c"] {
+            for uid in [0, 107, 1000] {
+                assert!(!is_mapped(map, uid), "{map}: {uid}");
+            }
+        }
+
+        let (own, pid) = (Uid::effective().as_raw(), std::process::id());
+        assert!(belongs_to(pid, own));
+        assert!(!belongs_to(pid, 4_000_000));
+        // It doesn't exist.
+        assert!(belongs_to(1 << 30, 4_000_000));
+    }
+
+    #[test]
+    fn command_lines_can_be_long() {
+        let mut command = Command::new("sleep");
+        let mut child = command.arg0("x".repeat(100_000)).arg("60").spawn().unwrap();
+        let title = || command_line(child.id()).unwrap();
+        // It takes a moment until the program has started.
+        wait_until(|| title().starts_with('x'));
+        let length = title().len();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(length, 64 * 1024);
+    }
+
+    #[test]
     fn workers_are_recognized() {
         // The brackets start a copy of the shell, and `cat` replaces another one. Both end when
         // the input is closed.
@@ -330,11 +420,7 @@ mod tests {
         let mut next_pid = || lines.next().unwrap().unwrap().parse().unwrap();
         let (copy, cat): (u32, u32) = (next_pid(), next_pid());
 
-        let started = Instant::now();
-        while Status::read(cat).unwrap().name != "cat" {
-            assert!(started.elapsed().as_secs() < 10, "It doesn't start");
-            sleep(Duration::from_millis(10));
-        }
+        wait_until(|| Status::read(cat).unwrap().name == "cat");
         let parent = |pid| Status::read(pid).unwrap().forked_from();
         assert_eq!(parent(copy), Some(shell.id()));
         assert_eq!(parent(cat), None);

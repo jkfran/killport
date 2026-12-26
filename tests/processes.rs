@@ -2,15 +2,17 @@
 
 mod common;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use common::output_of;
 use common::{
-    OTHER_ADDRESS, Server, ServerOptions, free_port, free_ports, has_ipv6, killport, open,
+    OTHER_ADDRESS, Server, ServerOptions, free_port, free_ports, has_ipv6, killport, killport_with,
+    open,
 };
 use serde_json::{Value, json};
 use std::io::PipeWriter;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
+#[cfg(any(target_os = "macos", windows))]
 use std::process::Command;
 
 // ─── Finding and killing ─────────────────────────────────────────────────────
@@ -150,9 +152,13 @@ fn only_the_name_of_the_program_is_shown() {
     assert!(output.stdout.contains(&server.service()), "{output:?}");
     assert!(!format!("{output:?}").contains(argument), "{output:?}");
 
+    // This is a detail that nobody expects.
     let output = killport(format!("--dry-run --verbose {port}"));
-    let start = format!("PID {} is '", server.pid());
-    assert!(output.stderr.starts_with(&start), "{output:?}");
+    assert!(!format!("{output:?}").contains(argument), "{output:?}");
+
+    let output = killport(format!("--dry-run -vv {port}"));
+    let start = format!("DEBUG: PID {} is '", server.pid());
+    assert!(output.stderr.contains(&start), "{output:?}");
     assert!(output.stderr.contains(argument), "{output:?}");
 }
 
@@ -210,22 +216,52 @@ fn the_main_thread_can_be_gone() {
     assert!(!server.is_running());
 }
 
+#[cfg(windows)]
+#[test]
+fn another_process_can_have_the_socket() {
+    let port = free_port();
+    let mut server = Server::with_behavior("shares its socket", [port]);
+    let killed = format!(
+        "Successfully killed {} listening on port {port}\n",
+        server.service()
+    );
+    let expected = format!(
+        "Port {port}: In use by an unknown process. The one that opened the port has ended, but \
+         it has probably started another one that still uses it: '{}' (PID ",
+        server.name()
+    );
+    let mut advice = String::new();
+    for stdout in [killed.as_str(), ""] {
+        let output = killport(port);
+        assert!(output.stderr.starts_with(&expected), "{output:?}");
+        assert_eq!((output.code, output.stdout.as_str()), (Some(1), stdout));
+        assert!(!server.is_running());
+        advice = output.stderr.split('\'').nth(3).unwrap().to_string();
+    }
+
+    // The advice has to be right.
+    assert!(advice.starts_with("taskkill "), "{advice}");
+    let output = output_of(Command::new("cmd").arg("/c").args(advice.split(' ')));
+    assert_eq!(output.code, Some(0), "{output:?}");
+    killport(port).assert(2, &format!("No service found using port {port}\n"), "");
+}
+
 #[test]
 fn clients_are_left_alone() {
     // These sockets belong to the test itself, so killport must not kill anything here.
     let server = open(|| TcpListener::bind("127.0.0.1:0").unwrap());
     let client = open(|| TcpStream::connect(server.local_addr().unwrap()).unwrap());
-    let udp_server = open(|| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let udp_port = free_port();
+    let udp_server = open(|| UdpSocket::bind(("127.0.0.1", udp_port)).unwrap());
     let udp_client = open(|| UdpSocket::bind("127.0.0.1:0").unwrap());
     let udp_address = udp_server.local_addr().unwrap();
     udp_client.connect(udp_address).unwrap();
 
     // The system has picked these ports for the connections.
-    let mut client_ports = vec![client.local_addr().unwrap().port()];
-    // Windows doesn't tell whether a UDP socket is connected.
-    if cfg!(unix) {
-        client_ports.push(udp_client.local_addr().unwrap().port());
-    }
+    let client_ports = [
+        client.local_addr().unwrap().port(),
+        udp_client.local_addr().unwrap().port(),
+    ];
     for port in client_ports {
         let expected = format!("No process found using port {port}\n");
         killport(format!("{port} --mode process --dry-run")).assert(2, &expected, "");
@@ -386,8 +422,10 @@ fn a_hidden_process_is_an_error() {
     // Containers can have users without a name.
     let user = nix::unistd::User::from_uid(me).unwrap();
     let user = user.map_or(me.to_string(), |user| user.name);
-    let expected =
-        format!("Port {port}: In use by a process of user '{user}'. Try again with sudo\n");
+    let expected = format!(
+        "Port {port}: In use by a process of user '{user}'. Try again with {}\n",
+        common::sudo()
+    );
     for option in ["--mode=auto", "--mode=process", "--dry-run", "--no-fail"] {
         killport(format!("{port} {option}")).assert(1, "", &expected);
     }
@@ -401,27 +439,38 @@ fn a_hidden_process_is_an_error() {
 
 #[cfg(unix)]
 #[test]
-fn virtual_machines_are_protected() {
-    // Lima, which Colima uses, can forward all ports with a single SSH connection. On Linux,
-    // killport recognizes it by its title. On macOS, it's the socket that controls it.
-    let port = free_port();
-    let mut server = Server::with_options(ServerOptions {
-        sockets: &[format!("tcp 127.0.0.1:{port}")],
-        behavior: "has an ssh.sock",
-        name: Some("ssh"),
-        title: Some("ssh: /home/me/.lima/default/ssh.sock [mux]"),
-        ..Default::default()
-    });
-    let service = server.service();
-    let expected = format!(
-        "Port {port}: In use by {service}, which containers or virtual machines depend on. \
-         Stop those instead, or use --mode process to kill it anyway\n"
-    );
-    killport(port).assert(1, "", &expected);
-    assert!(server.is_running());
+fn container_runtimes_are_protected() {
+    let lima = "ssh: /home/me/.lima/default/ssh.sock [mux]";
+    for (name, title) in [
+        // Lima, which Colima uses, can forward all ports with a single SSH connection. On
+        // Linux, killport recognizes it by its title. On macOS, it's the socket that controls
+        // it.
+        ("ssh", lima),
+        // Podman 3 starts itself again to forward a port. It's only available on Linux.
+        ("podman", "containers-rootlessport"),
+    ] {
+        if name == "podman" && cfg!(not(target_os = "linux")) {
+            continue;
+        }
+        let port = free_port();
+        let mut server = Server::with_options(ServerOptions {
+            sockets: &[format!("tcp 127.0.0.1:{port}")],
+            behavior: "has an ssh.sock",
+            name: Some(name),
+            title: Some(title),
+            ..Default::default()
+        });
+        let service = server.service();
+        let expected = format!(
+            "Port {port}: In use by {service}, which containers or virtual machines depend on. \
+             Stop those instead, or use --mode process to kill it anyway\n"
+        );
+        killport(port).assert(1, "", &expected);
+        assert!(server.is_running());
 
-    let expected = format!("Successfully killed {service} listening on port {port}\n");
-    killport(format!("{port} --mode process")).assert(0, &expected, "");
+        let expected = format!("Successfully killed {service} listening on port {port}\n");
+        killport(format!("{port} --mode process")).assert(0, &expected, "");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -434,8 +483,7 @@ fn a_sandbox_can_hide_the_ports_of_others() {
         command.args(["-p", profile, program]);
         command
     };
-    let check = in_sandbox("true").output();
-    if !check.is_ok_and(|output| output.status.success()) {
+    if output_of(&mut in_sandbox("true")).code != Some(0) {
         eprintln!("skipping: the tests already run in a sandbox");
         return;
     }
@@ -574,6 +622,39 @@ fn messages_can_be_hidden() {
     let output = killport(format!("{port} -vvv --no-fail"));
     assert_eq!(output.code, Some(0));
     assert_eq!(output.stdout, expected);
+
+    // An error is important, so it takes both to hide it.
+    let server = Server::start([port]);
+    let signal = missing_signal();
+    let expected = format!(
+        "Port {port}: Failed to kill {}: this system can't send {signal} to a process\n",
+        server.service()
+    );
+    for (option, stderr) in [("-q", expected.as_str()), ("-qq", "")] {
+        killport(format!("{port} --signal {signal} {option}")).assert(1, "", stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn names_can_not_control_the_terminal() {
+    let port = free_port();
+    let mut server = Server::with_options(ServerOptions {
+        sockets: &[format!("tcp 127.0.0.1:{port}")],
+        name: Some("\u{1b}[31mred"),
+        ..Default::default()
+    });
+    let (_, list, _) = json_of(format!("--list {port}"));
+    assert_eq!(list[0]["name"], server.name());
+
+    let failing = format!("--signal {}", missing_signal());
+    for option in ["--list", "--dry-run", &failing, "-v"] {
+        let output = killport(format!("{port} {option}"));
+        let text = output.stdout + &output.stderr;
+        assert!(text.contains("\u{fffd}[31mred"), "{option}: {text:?}");
+        assert!(!text.contains('\u{1b}'), "{option}: {text:?}");
+    }
+    assert!(!server.is_running());
 }
 
 /// Returns a pipe that nobody reads from anymore. The one to a program like `head` can get
@@ -585,36 +666,26 @@ fn closed_pipe() -> PipeWriter {
 
 #[test]
 fn nobody_has_to_read_the_results() {
-    let port = free_port();
-    let run = |option: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
-        command
-            .arg(port.to_string())
-            .args(option.split_whitespace());
-        let output = command.stdout(closed_pipe()).output().unwrap();
-        (
-            output.status.code(),
-            String::from_utf8(output.stderr).unwrap(),
-        )
+    let run = |arguments: String| {
+        killport_with(arguments, |command| {
+            command.stdout(closed_pipe());
+        })
     };
+    let port = free_port();
     for option in ["--list", "--list --json", "--dry-run", "", "--help"] {
         let _server = Server::start([port]);
-        assert_eq!(run(option), (Some(0), String::new()), "{option}");
+        run(format!("{port} {option}")).assert(0, "", "");
     }
 
     // The first message can't be shown, but the error can.
     let server = Server::start([port]);
     let unused = free_port();
     let signal = missing_signal();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
-    command.args([&unused.to_string(), &port.to_string(), "--signal", signal]);
-    let output = command.stdout(closed_pipe()).output().unwrap();
     let expected = format!(
         "Port {port}: Failed to kill {}: this system can't send {signal} to a process\n",
         server.service()
     );
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
-    assert_eq!(output.status.code(), Some(1));
+    run(format!("{unused} {port} --signal {signal}")).assert(1, "", &expected);
 }
 
 #[test]
@@ -622,13 +693,13 @@ fn nobody_has_to_read_the_messages() {
     let port = free_ports(5);
     let ports = [port, port + 1, port + 2, port + 3, port + 4];
     let mut servers = ports.map(|port| Server::start([port]));
-    let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
-    command.args(ports.map(|port| port.to_string())).arg("-vvv");
-    let output = command.stderr(closed_pipe()).output().unwrap();
+    let output = killport_with(format!("{port}-{} -vvv", port + 4), |command| {
+        command.stderr(closed_pipe());
+    });
     // None of them may be left because of that.
     assert!(!servers.iter_mut().any(Server::is_running));
-    let lines = String::from_utf8(output.stdout).unwrap().lines().count();
-    assert_eq!((output.status.code(), lines), (Some(0), 5));
+    assert_eq!(output.stdout.lines().count(), 5, "{output:?}");
+    assert_eq!(output.code, Some(0));
 }
 
 #[cfg(target_os = "linux")]
@@ -637,14 +708,13 @@ fn printing_can_fail() {
     let port = free_port();
     for option in ["--json", "--list", "--no-fail"] {
         let _server = Server::start([port]);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
-        command.args([&port.to_string(), option]);
-        // This behaves like a disk that is full.
-        command.stdout(std::fs::File::create("/dev/full").unwrap());
-        let output = command.output().unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.starts_with("Can't print the results: "), "{stderr}");
-        assert_eq!(output.status.code(), Some(1), "{option}");
+        let output = killport_with(format!("{port} {option}"), |command| {
+            // This behaves like a disk that is full.
+            command.stdout(std::fs::File::create("/dev/full").unwrap());
+        });
+        let start = "Can't print the results: ";
+        assert!(output.stderr.starts_with(start), "{option}: {output:?}");
+        assert_eq!(output.code, Some(1), "{option}");
     }
 }
 
@@ -671,6 +741,28 @@ fn mistakes_are_not_the_same_as_nothing_found() {
         assert_eq!(output.stdout, "", "{arguments}");
         assert!(output.stderr.starts_with("error: "), "{output:?}");
     }
+}
+
+#[test]
+fn large_ranges_can_only_be_listed() {
+    let port = free_port();
+    let server = Server::start([port]);
+    let list = killport("--list 1-65535");
+    assert!(list.stdout.contains(&server.pid().to_string()), "{list:?}");
+    assert_eq!(list.code, Some(0));
+
+    // Other programs can use some of these ports, so there can be other lines and errors, too.
+    let output = killport(format!("--dry-run {port}-{}", port + 1023));
+    let expected = format!("Would kill {} listening on port {port}\n", server.service());
+    assert!(output.stdout.contains(&expected), "{output:?}");
+
+    let range = format!("{port}-{}", port + 1024);
+    let output = killport(format!("--dry-run {range}"));
+    let start = format!(
+        "error: {range} are too many ports to kill something on all of them. The limit is 1024.\n"
+    );
+    assert!(output.stderr.starts_with(&start), "{output:?}");
+    assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
 }
 
 #[test]

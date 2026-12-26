@@ -79,6 +79,11 @@ pub(crate) enum Role {
     /// Containers or virtual machines depend on it, because it runs them or forwards their
     /// ports.
     ContainerRuntime,
+    /// It got the socket from a process of another user. Any user can do that to a program that
+    /// accepts files from others. On Windows, the one who opened the socket has to have access to
+    /// the program anyway.
+    #[cfg_attr(windows, allow(dead_code))]
+    Stranger,
     /// The user isn't allowed to end it. Only Windows tells that in advance. Other systems
     /// don't show who has the socket then.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -104,6 +109,11 @@ pub(crate) enum Owner {
         user: Option<String>,
         /// Whether that would be different with more permissions.
         needs_permission: bool,
+        /// The processes that it can be, if there is a hint.
+        candidates: Vec<Process>,
+        /// Whether it belongs to neither root nor the user. It's unlikely that it runs the
+        /// containers of the user then.
+        is_foreign: bool,
     },
 }
 
@@ -233,9 +243,14 @@ fn not_supported(signal: Signal) -> io::Error {
 /// All systems use the same list, because the names of other systems do no harm.
 fn role_of_program(name: &str) -> Role {
     let name = name.to_ascii_lowercase();
-    match name.strip_suffix(".exe").unwrap_or(&name) {
-        // Windows restarts if there is no lsass.
-        "launchd" | "lsass" | "systemd" => Role::System,
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    // Nix wraps some programs in a script, and calls the real one ".limactl-wrapped".
+    let unwrapped = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix("-wrapped"));
+    match unwrapped.unwrap_or(name) {
+        // Windows restarts if there is no lsass. An svchost can run a lot of its services.
+        "launchd" | "lsass" | "svchost" | "systemd" => Role::System,
         // Docker
         "containerd" | "docker-proxy" | "dockerd" | "rootlesskit" | "vpnkit" | "vpnkit-bridge" => {
             Role::ContainerRuntime
@@ -243,8 +258,14 @@ fn role_of_program(name: &str) -> Role {
         // Podman and CRI-O
         "aardvark-dns" | "conmon" | "conmonrs" | "crio" | "gvproxy" | "pasta" | "pasta.avx2"
         | "passt" | "passt.avx2" | "rootlessport" | "slirp4netns" => Role::ContainerRuntime,
-        // Lima, which Colima uses, Rancher Desktop, and the Windows Subsystem for Linux
-        "host-switch" | "limactl" | "wslrelay" => Role::ContainerRuntime,
+        // Lima, which Colima uses, and Rancher Desktop
+        "host-switch" | "limactl" => Role::ContainerRuntime,
+        // The Windows Subsystem for Linux. Some versions of it run in a dllhost.
+        "dllhost" | "wslhost" | "wslrelay" => Role::ContainerRuntime,
+        // Parallels, VirtualBox and VMware. QEMU isn't here, because developers often want to
+        // kill it. The emulator of Android is one, for example.
+        "prl_naptd" | "vboxheadless" | "vboxnetnat" | "virtualboxvm" | "vmnat" | "vmnet-natd"
+        | "vmware-vmx" => Role::ContainerRuntime,
         // Docker Desktop and OrbStack consist of several programs.
         name if name.starts_with("com.docker.") || name.starts_with("orbstack") => {
             Role::ContainerRuntime
@@ -257,6 +278,18 @@ fn role_of_program(name: &str) -> Role {
 mod tests {
     use super::*;
     use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+
+    /// Opens a UDP socket on a port that nothing else uses with this protocol. Windows only
+    /// tells the difference between servers and clients if the server has asked for the port.
+    fn open_udp(address: &str) -> UdpSocket {
+        loop {
+            let free = UdpSocket::bind(address).unwrap().local_addr().unwrap();
+            // Something else can have taken it in the meantime.
+            if let Ok(socket) = UdpSocket::bind(free) {
+                return socket;
+            }
+        }
+    }
 
     /// Returns how often this process is found on a port. Other programs can use the same port
     /// with other addresses.
@@ -284,7 +317,7 @@ mod tests {
             let server_address = server.local_addr().unwrap();
             assert_eq!(count_sockets(server_address, Protocol::Tcp), 1);
 
-            let udp_server = UdpSocket::bind(address).unwrap();
+            let udp_server = open_udp(address);
             let udp_server_address = udp_server.local_addr().unwrap();
             assert_eq!(count_sockets(udp_server_address, Protocol::Udp), 1);
 
@@ -297,14 +330,10 @@ mod tests {
             // The connection doesn't count for the server, either.
             assert_eq!(count_sockets(server_address, Protocol::Tcp), 1);
 
-            // Windows doesn't tell whether a UDP socket is connected.
-            #[cfg(unix)]
-            {
-                let client = UdpSocket::bind(address).unwrap();
-                client.connect(udp_server_address).unwrap();
-                let client_address = client.local_addr().unwrap();
-                assert_eq!(count_sockets(client_address, Protocol::Udp), 0);
-            }
+            let client = UdpSocket::bind(address).unwrap();
+            client.connect(udp_server_address).unwrap();
+            let client_address = client.local_addr().unwrap();
+            assert_eq!(count_sockets(client_address, Protocol::Udp), 0);
         }
     }
 
@@ -340,21 +369,46 @@ mod tests {
     #[test]
     fn the_role_depends_on_the_name() {
         for name in [
-            "dockerd",
+            "containerd",
             "docker-proxy",
+            "dockerd",
+            "rootlesskit",
+            "vpnkit",
+            "vpnkit-bridge.exe",
             "com.docker.backend",
             "com.docker.backend.exe",
             "OrbStack Helper",
-            "rootlessport",
-            "pasta.avx2",
+            "aardvark-dns",
             "conmon",
-            "wslrelay.exe",
+            "conmonrs",
+            "crio",
+            "gvproxy",
+            "gvproxy.exe",
+            "pasta",
+            "pasta.avx2",
+            "passt",
+            "passt.avx2",
+            "rootlessport",
+            "slirp4netns",
+            "host-switch.exe",
             "limactl",
+            ".limactl-wrapped",
+            "DllHost.exe",
+            "wslhost.exe",
+            "wslrelay.exe",
+            "prl_naptd",
+            "VBoxHeadless.exe",
+            "VBoxNetNAT",
+            "VirtualBoxVM",
+            "vmnat.exe",
+            "vmnet-natd",
+            "vmware-vmx",
         ] {
             assert_eq!(role_of_program(name), Role::ContainerRuntime, "{name}");
         }
-        assert_eq!(role_of_program("launchd"), Role::System);
-        assert_eq!(role_of_program("systemd"), Role::System);
+        for name in ["launchd", "systemd", "lsass.exe", "svchost.exe"] {
+            assert_eq!(role_of_program(name), Role::System, "{name}");
+        }
         for name in [
             "docker-registry",
             "dockerd-exporter",
@@ -362,6 +416,9 @@ mod tests {
             "systemd-resolved",
             "ssh",
             "node",
+            ".node-wrapped",
+            "limactl-wrapped",
+            "-wrapped",
             "",
         ] {
             assert_eq!(role_of_program(name), Role::Program, "{name}");

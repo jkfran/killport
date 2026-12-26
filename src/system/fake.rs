@@ -74,7 +74,7 @@ impl State {
         });
     }
 
-    /// Adds a socket of a process that the system doesn't show.
+    /// Adds a socket of a process that the system doesn't show. killport runs as the user "me".
     pub fn hide(&mut self, user: &str, (port, protocol): Endpoint) {
         self.sockets.push(Socket {
             port,
@@ -82,30 +82,60 @@ impl State {
             owner: Owner::Hidden {
                 user: Some(user.to_string()),
                 needs_permission: true,
+                candidates: vec![],
+                is_foreign: user != "root" && user != "me",
+            },
+        });
+    }
+
+    /// Adds a socket of a process that nobody can find, not even with more permissions.
+    pub fn lose(&mut self, (port, protocol): Endpoint) {
+        self.sockets.push(Socket {
+            port,
+            protocol,
+            owner: Owner::Hidden {
+                user: None,
+                needs_permission: false,
+                candidates: vec![],
+                is_foreign: false,
             },
         });
     }
 
     /// Makes a process one that the user isn't allowed to end.
     pub fn put_out_of_reach(&mut self, pid: u32) {
+        self.set_role(pid, Role::OutOfReach);
+    }
+
+    /// Makes a process one that got its sockets from another user.
+    pub fn make_stranger(&mut self, pid: u32) {
+        self.set_role(pid, Role::Stranger);
+    }
+
+    fn set_role(&mut self, pid: u32, role: Role) {
         for socket in &mut self.sockets {
             if let Owner::Process(process) = &mut socket.owner
                 && process.pid == pid
             {
-                process.role = Role::OutOfReach;
+                process.role = role;
             }
         }
     }
 
     /// Starts a container that publishes some ports.
     pub fn publish<const N: usize>(&mut self, name: &str, ports: [Endpoint; N]) {
-        self.publish_elsewhere(name, ports);
-        self.containers.last_mut().unwrap().is_elsewhere = false;
+        self.publish_on("0.0.0.0", name, ports);
     }
 
     /// Starts a container that publishes some ports, but in another network than the one that
     /// killport uses.
     pub fn publish_elsewhere<const N: usize>(&mut self, name: &str, ports: [Endpoint; N]) {
+        self.publish_on("0.0.0.0", name, ports);
+        self.containers.last_mut().unwrap().is_elsewhere = true;
+    }
+
+    /// Starts a container that publishes some ports of an address.
+    pub fn publish_on<const N: usize>(&mut self, address: &str, name: &str, ports: [Endpoint; N]) {
         self.containers.push(PublishedContainer {
             container: Container {
                 id: format!("id of {name}"),
@@ -113,12 +143,12 @@ impl State {
             },
             ports: ports
                 .map(|(port, protocol)| PublishedPort {
-                    address: "0.0.0.0".to_string(),
+                    address: address.to_string(),
                     port,
                     protocol,
                 })
                 .into(),
-            is_elsewhere: true,
+            is_elsewhere: false,
         });
     }
 

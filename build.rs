@@ -44,6 +44,11 @@ fn generate() -> std::io::Result<()> {
     for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
         clap_complete::generate_to(shell, &mut command, "killport", &completions)?;
     }
+    // With two colons, zsh takes everything after the first port for ports. Then it doesn't
+    // offer the options anymore.
+    let zsh = completions.join("_killport");
+    let text = fs::read_to_string(&zsh)?;
+    fs::write(zsh, text.replace("'*::ports", "'*:ports"))?;
 
     // Man pages have a section of their own for each of the texts at the end of the help.
     let command = command.after_help(None::<&str>);

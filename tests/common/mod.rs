@@ -39,15 +39,22 @@ pub fn killport_with(arguments: impl ToString, change: impl FnOnce(&mut Command)
     command.args(arguments.to_string().split_whitespace());
     // Some settings turn on colors even if the output isn't shown in a terminal.
     command.env("NO_COLOR", "1");
-    change(&mut command);
-    output_of(&mut command)
+    change(read_output(&mut command));
+    wait_for(&mut command)
 }
 
 /// Runs a program.
 pub fn output_of(command: &mut Command) -> Output {
+    wait_for(read_output(command))
+}
+
+fn read_output(command: &mut Command) -> &mut Command {
     let command = command.stdin(Stdio::null());
-    let child = spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()));
-    let output = child.wait_with_output().unwrap();
+    command.stdout(Stdio::piped()).stderr(Stdio::piped())
+}
+
+fn wait_for(command: &mut Command) -> Output {
+    let output = spawn(command).wait_with_output().unwrap();
     Output {
         code: output.status.code(),
         stdout: String::from_utf8(output.stdout).unwrap(),
@@ -55,7 +62,8 @@ pub fn output_of(command: &mut Command) -> Output {
     }
 }
 
-/// Opens sockets while no other test starts a program.
+/// Opens sockets while no other test starts a program. `sockets` can't start one either, so it
+/// can't call [`free_port`].
 ///
 /// On macOS, that program could inherit the socket, because it takes two steps to open one
 /// that can't be inherited. The program would then use the port, too.
@@ -75,6 +83,18 @@ fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How killport says that it needs the permissions of root.
+#[cfg(unix)]
+pub fn sudo() -> String {
+    if cfg!(target_os = "linux") {
+        // sudo wouldn't find it without the folder.
+        let killport = std::fs::canonicalize(env!("CARGO_BIN_EXE_killport")).unwrap();
+        format!("sudo {}", killport.display())
+    } else {
+        "sudo".to_string()
+    }
+}
+
 /// Returns a port that nothing uses, with any protocol or address.
 ///
 /// The tests kill whatever uses it. That's why it's none of the ports that the system gives to
@@ -92,8 +112,10 @@ pub fn free_ports(count: u16) -> u16 {
         if (port..port + count).all(|port| claim(port) && is_free(port)) {
             // Another program can use one of them with an address that wasn't tried.
             let list = killport(format!("--list --mode process {port}-{}", port + count - 1));
-            if list.code == Some(2) {
-                return port;
+            match list.code {
+                Some(2) => return port,
+                Some(0) => {}
+                _ => panic!("killport can't list ports: {list:?}"),
             }
         }
     }
@@ -101,9 +123,10 @@ pub fn free_ports(count: u16) -> u16 {
 }
 
 /// Makes sure that no other test program picks the same port. The sign for that is a socket on
-/// another port, which stays open until this program ends.
+/// another port, which stays open until this program ends. The system doesn't give that one to
+/// programs either.
 fn claim(port: u16) -> bool {
-    let sign = open(|| UdpSocket::bind(("127.0.0.1", port + 10_000)));
+    let sign = open(|| UdpSocket::bind(("127.0.0.1", port - 10_000)));
     sign.map(std::mem::forget).is_ok()
 }
 
@@ -283,7 +306,18 @@ fn server() {
 
     let behavior = std::env::var("SERVER_BEHAVIOR").unwrap();
     prepare(&behavior);
-    let mut open: Vec<_> = sockets.split(',').map(open_socket).collect();
+    let mut open: Vec<_> = match behavior.as_str() {
+        "has got a socket" => vec![],
+        _ => sockets.split(',').map(open_socket).collect(),
+    };
+    #[cfg(windows)]
+    if behavior == "shares its socket" {
+        share(open[0].downcast_ref().unwrap());
+    }
+    #[cfg(unix)]
+    if behavior == "opens its ports as another user" {
+        change_user(0);
+    }
     #[cfg(target_os = "linux")]
     if behavior == "ends its main thread" {
         thread::spawn(end_main_thread);
@@ -306,10 +340,7 @@ fn server() {
         }
         "starts another one on SIGTERM" => {
             open.clear();
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command.args(std::env::args_os().skip(1));
-            command.env("SERVER_BEHAVIOR", "").stdout(Stdio::piped());
-            wait_until_ready(&mut spawn(&mut command));
+            start_another("");
         }
         "reloads on SIGHUP" => loop {
             thread::sleep(Duration::from_secs(1));
@@ -317,6 +348,27 @@ fn server() {
         _ => {}
     }
     std::process::exit(0);
+}
+
+/// Starts this program again. It ends together with this one's test.
+fn start_another(behavior: &str) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(std::env::args_os().skip(1));
+    command.env("SERVER_BEHAVIOR", behavior);
+    wait_until_ready(&mut spawn(command.stdout(Stdio::piped())));
+}
+
+/// Starts a program that gets the socket, too, as the development server of Flask does.
+#[cfg(windows)]
+fn share(socket: &TcpListener) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{FALSE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    let handle = socket.as_raw_socket() as windows_sys::Win32::Foundation::HANDLE;
+    // SAFETY: the socket is open.
+    let result = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    assert_ne!(result, FALSE);
+    start_another("has got a socket");
 }
 
 static GOT_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -343,6 +395,9 @@ fn prepare(behavior: &str) {
         };
     }
 
+    if behavior == "opens its ports as another user" {
+        change_user(1_000_000);
+    }
     if behavior == "has an ssh.sock" {
         // It has the same name as the one that controls an SSH connection of Lima. Its path
         // can't be long.
@@ -357,6 +412,13 @@ fn prepare(behavior: &str) {
         // SAFETY: it only changes this setting.
         unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, 0) };
     }
+}
+
+/// Makes this program do things as another user. Only root can do this.
+#[cfg(unix)]
+fn change_user(uid: u32) {
+    // SAFETY: it only changes this setting.
+    assert_eq!(unsafe { nix::libc::seteuid(uid) }, 0);
 }
 
 #[cfg(windows)]

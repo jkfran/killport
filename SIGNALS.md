@@ -46,4 +46,4 @@ Programs can use all other signals for something else. Many servers reload their
 
 ## Windows
 
-Windows has no signals. The signals that are meant to end a program end it immediately, without letting it finish its work, so `--graceful` makes no difference for processes. The other ones are an error. Linux containers get all signals, even on Windows.
+Windows has no signals. The signals that are meant to end a program end it immediately, without letting it finish its work, so `--graceful` makes no difference for processes. The program has the exit code 1 then, as with `taskkill /F`. The other signals are an error. Linux containers get all signals, even on Windows.

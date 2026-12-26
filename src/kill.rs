@@ -57,6 +57,8 @@ pub enum Method {
     Signal(Signal),
     /// Ask for it with a `SIGTERM`, or with the signal that a container is set up to stop
     /// with. What is still running after the timeout gets a `SIGKILL`.
+    ///
+    /// Processes on Windows can't be asked. They end immediately.
     Graceful,
 }
 
@@ -199,17 +201,12 @@ pub(crate) fn kill<S: System>(
         if is_there && *result == Ok(Outcome::StoppedListening) {
             *result = Err(KillError::InUseAgain);
         }
+        // It isn't there if killport can't look for containers anymore.
+        let is_unknown =
+            matches!(listener.service, Service::Container(_)) && search.is_runtime_broken;
         // It can have left on its own, for example because the main process of a server did.
-        if !is_there && result.is_err() {
-            *result = match &listener.service {
-                Service::Process(process) if !search.system.is_process_running(process) => {
-                    Ok(Outcome::Killed)
-                }
-                Service::Process(_) | Service::Hidden { .. } => Ok(Outcome::StoppedListening),
-                // It isn't there because killport can't look for containers anymore.
-                Service::Container(_) if search.is_runtime_broken => continue,
-                Service::Container(_) => Ok(Outcome::Killed),
-            };
+        if !is_there && !is_unknown && result.is_err() {
+            *result = Ok(outcome_without_port(search.system, &listener.service));
         }
     }
     // Something else can have taken over a port.
@@ -230,6 +227,17 @@ pub(crate) fn kill<S: System>(
     }
     results.sort_by_key(|result| result.listener.port);
     results
+}
+
+/// Returns what happened to something that doesn't use the port anymore.
+fn outcome_without_port(system: &impl System, service: &Service) -> Outcome {
+    match service {
+        Service::Process(process) if system.is_process_running(process) => {
+            Outcome::StoppedListening
+        }
+        Service::Hidden { .. } => Outcome::StoppedListening,
+        Service::Process(_) | Service::Container(_) => Outcome::Killed,
+    }
 }
 
 /// Looks at the ports again, once everything that is about to leave them had time for that.
@@ -259,8 +267,26 @@ fn look_again<S: System>(search: &mut Search<S>, before: &Found) -> io::Result<F
     }
 }
 
+/// Kills listeners that were found some time ago. Those that have closed their port since then
+/// are left alone.
+pub(crate) fn kill_earlier_ones<S: System>(
+    system: &S,
+    listeners: &[Listener],
+    options: &KillOptions,
+) -> Vec<KillResult> {
+    let is_listening = still_listening(system, listeners);
+    let (current, others): (Vec<_>, Vec<_>) = listeners.iter().cloned().partition(is_listening);
+    let mut results = kill_listeners(system, &current, options);
+    results.extend(others.into_iter().map(|listener| KillResult {
+        result: Ok(outcome_without_port(system, &listener.service)),
+        listener,
+    }));
+    results.sort_by_key(|result| listeners.iter().position(|l| *l == result.listener));
+    results
+}
+
 /// Kills some listeners, and waits until they are gone.
-pub(crate) fn kill_listeners<S: System>(
+fn kill_listeners<S: System>(
     system: &S,
     listeners: &[Listener],
     options: &KillOptions,
@@ -299,7 +325,8 @@ pub(crate) fn kill_listeners<S: System>(
         }
     };
 
-    let is_listening = still_listening(system, &targets, listeners);
+    let is_running = targets.iter().any(Target::is_running);
+    let is_listening = is_running.then(|| still_listening(system, listeners));
     let result_of = |listener: &Listener| {
         if let Some(refusal) = listener.refusal {
             return Err(KillError::Refused(refusal));
@@ -309,10 +336,10 @@ pub(crate) fn kill_listeners<S: System>(
         match target.map(|target| &target.state) {
             Some(State::Failed(error)) => Err(error.clone()),
             Some(State::Running) if !options.frees_ports() => Ok(Outcome::Signaled),
-            Some(State::Running) if is_listening(listener) => {
-                Err(KillError::StillRunning { signal, waited })
-            }
-            Some(State::Running) => Ok(Outcome::StoppedListening),
+            Some(State::Running) => match &is_listening {
+                Some(is_listening) if !is_listening(listener) => Ok(Outcome::StoppedListening),
+                _ => Err(KillError::StillRunning { signal, waited }),
+            },
             Some(State::Gone) | None => Ok(Outcome::Killed),
         }
     };
@@ -415,19 +442,14 @@ fn wait(system: &impl System, targets: &mut [Target], limit: Duration) {
     }
 }
 
-/// Finds out whether the targets that are still running have at least closed their ports.
-/// Servers do that before they finish open requests.
+/// Finds out which listeners still have their port open. Servers often close it before they
+/// finish open requests.
 fn still_listening<S: System>(
     system: &S,
-    targets: &[Target],
     listeners: &[Listener],
-) -> impl Fn(&Listener) -> bool {
+) -> impl Fn(&Listener) -> bool + use<S> {
     let is_wanted = |port| listeners.iter().any(|listener| listener.port == port);
-    let sockets = if targets.iter().any(Target::is_running) {
-        system.find_sockets(&is_wanted).ok()
-    } else {
-        None
-    };
+    let sockets = system.find_sockets(&is_wanted).ok();
     move |listener| {
         let Service::Process(process) = &listener.service else {
             // The ports of a container are open for as long as it runs.
@@ -547,7 +569,7 @@ mod tests {
     #[test]
     fn all_get_the_signal_before_the_waiting() {
         let computer = Computer::new(|now| {
-            now.publish("db", [tcp(5432)]);
+            now.publish("web", [tcp(80)]);
             for pid in [42, 43] {
                 now.start(pid, "node", [tcp(3000)]);
                 now.react(pid, move |now, _| now.later(2000, move |now| now.end(pid)));
@@ -556,14 +578,15 @@ mod tests {
         assert_eq!(
             kill_all(&computer, Mode::Auto, &with_signal(Signal::TERM)),
             [
+                "80 container 'web': Killed",
                 "3000 process 'node' (PID 42): Killed",
                 "3000 process 'node' (PID 43): Killed",
-                "5432 container 'db': Killed",
             ]
         );
+        // Docker takes its time to answer, so the processes don't wait for it.
         assert_eq!(
             computer.signals(),
-            ["42 SIGTERM", "43 SIGTERM", "db SIGTERM"]
+            ["42 SIGTERM", "43 SIGTERM", "web SIGTERM"]
         );
         assert!((2000..2100).contains(&computer.clock()));
     }
@@ -578,6 +601,19 @@ mod tests {
         assert!(results[0].starts_with("80 process 'protected' (PID 41): Failed"));
         assert!(results[0].contains("PermissionDenied"));
         assert_eq!(results[1..], ["3000 process 'node' (PID 42): Killed"]);
+    }
+
+    #[test]
+    fn it_can_be_unknown_whether_a_port_is_open() {
+        let computer = Computer::new(|now| {
+            now.start(42, "node", [tcp(3000)]);
+            now.react(42, |now, _| now.break_sockets(ErrorKind::Other));
+        });
+        // So it's no success if the process has only got a signal.
+        assert_eq!(
+            kill_all(&computer, Mode::Process, &with_signal(Signal::TERM)),
+            ["3000 process 'node' (PID 42): StillRunning { signal: SIGTERM, waited: 5s }"]
+        );
     }
 
     #[test]
@@ -817,25 +853,50 @@ mod tests {
 
     #[test]
     fn programs_can_look_like_forwarders() {
-        // As long as the container is running, this could be a runtime that killport doesn't
-        // know yet.
-        let computer = Computer::new(|now| {
-            now.publish("web", [tcp(8080)]);
-            now.start(42, "node", [tcp(8080)]);
-        });
+        // killport doesn't know this program. If it forwards the port to the container, it closes
+        // the port soon after that is gone.
+        let computer = |is_forwarder| {
+            Computer::new(move |now| {
+                now.publish("web", [tcp(8080)]);
+                now.start(42, "node", [tcp(8080)]);
+                now.react("web", move |now, _| {
+                    now.end("web");
+                    if is_forwarder {
+                        now.later(1000, |now| now.close(8080));
+                    }
+                });
+            })
+        };
         let options = KillOptions::default();
+        let forwarder = computer(true);
         assert_eq!(
-            kill_all(&computer, Mode::Auto, &options),
+            kill_all(&forwarder, Mode::Auto, &options),
             [
                 "8080 container 'web': Killed",
-                "8080 process 'node' (PID 42): InUseAgain",
+                "8080 process 'node' (PID 42): StoppedListening"
             ]
         );
-        assert_eq!(computer.clock(), 5000);
+        assert!((1000..1200).contains(&forwarder.clock()));
+
+        // Otherwise, it was there before the container.
+        let program = computer(false);
         assert_eq!(
-            kill_all(&computer, Mode::Auto, &options),
-            ["8080 process 'node' (PID 42): Killed"]
+            kill_all(&program, Mode::Auto, &options),
+            [
+                "8080 container 'web': Killed",
+                "8080 process 'node' (PID 42): Refused(PossibleForwarder)"
+            ]
         );
+        assert_eq!(program.clock(), 5000);
+        assert_eq!(program.signals(), ["web SIGKILL"]);
+        // That's clear now, because the container is gone.
+        let killed = ["8080 process 'node' (PID 42): Killed"];
+        assert_eq!(kill_all(&program, Mode::Auto, &options), killed);
+
+        // The user can also say it.
+        let program = computer(false);
+        assert_eq!(kill_all(&program, Mode::Process, &options), killed);
+        assert_eq!(program.signals(), ["42 SIGKILL"]);
     }
 
     #[test]
@@ -1114,23 +1175,34 @@ mod tests {
             now.start(42, "node", [tcp(3000)]);
             now.start(43, "python", [tcp(3000)]);
             now.start(44, "ruby", [tcp(3000)]);
+            now.start(45, "java", [tcp(80), tcp(3001)]);
+            now.publish("db", [tcp(5432)]);
         });
         let mut search = Search::new(&computer, vec![PortRange::ALL], Mode::Auto);
         let mut listeners = search.look().unwrap().listeners;
         listeners.retain(|listener| !listener.service.to_string().contains("python"));
-        // This one ends before it gets a signal.
-        computer.change(|now| now.end(44));
+        listeners.retain(|listener| listener.port != 80);
+        // These end, or close the port that was picked, before they get a signal.
+        computer.change(|now| {
+            now.end(44);
+            now.close(3001);
+        });
 
-        let results = kill_listeners(&computer, &listeners, &KillOptions::default());
-        assert_eq!(
-            describe(&results),
-            [
-                "22 process 'systemd' (PID 1): Refused(System)",
-                "3000 process 'node' (PID 42): Killed",
-                "3000 process 'ruby' (PID 44): Killed",
-            ]
-        );
-        assert_eq!(computer.signals(), ["42 SIGKILL"]);
+        let expected = [
+            "22 process 'systemd' (PID 1): Refused(System)",
+            "3000 process 'node' (PID 42): Killed",
+            "3000 process 'ruby' (PID 44): Killed",
+            "3001 process 'java' (PID 45): StoppedListening",
+            "5432 container 'db': Killed",
+        ];
+        let mut options = KillOptions::default();
+        for dry_run in [true, false] {
+            assert_eq!(computer.signals(), [""; 0]);
+            options.dry_run = dry_run;
+            let results = kill_earlier_ones(&computer, &listeners, &options);
+            assert_eq!(describe(&results), expected);
+        }
+        assert_eq!(computer.signals(), ["42 SIGKILL", "db SIGKILL"]);
     }
 
     #[test]

@@ -110,7 +110,7 @@ jobs:
       - name: Tag the commit
         run: |
           if ! git push origin "HEAD:refs/tags/v$VERSION"; then
-            echo "::error::Can't push the tag v$VERSION. It may be left over from a release of another commit that failed. If this version isn't on crates.io, delete the tag and run this again."
+            echo "::error::Can't push the tag v$VERSION. It may be left over from a release of another commit that failed. If this version is on crates.io, run the failed release of that commit again. If it isn't, delete the tag and run this again."
             exit 1
           fi
 

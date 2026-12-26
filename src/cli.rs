@@ -13,7 +13,7 @@ pub const MAX_PORTS: usize = 1024;
 pub const EXAMPLES: &str = "  \
   killport 3000               Kill what listens on port 3000
   killport 3000-3010 :8080    Kill what listens on any of these ports
-  killport postgresql         Kill what listens on the port of PostgreSQL
+  killport https              Kill what listens on the port of HTTPS
   killport --graceful 3000    Let it finish its work first, if that doesn't take too long
   killport --list             List all ports that are in use";
 
@@ -21,7 +21,7 @@ pub const EXAMPLES: &str = "  \
 pub const EXIT_CODES: &str = "  \
   0  It worked
   1  Something went wrong, or something still uses a port
-  2  Nothing uses one of the ports, or none of a range";
+  2  Nothing uses one of the ports, or a whole range of them";
 
 /// Kills the processes and containers that listen on a port
 #[derive(Debug, Parser)]
@@ -66,7 +66,8 @@ pub struct Args {
     )]
     pub signal: Signal,
 
-    /// Send a SIGTERM first, and a SIGKILL to what is still running after the timeout
+    /// Send a SIGTERM first, and a SIGKILL to what is still running after the timeout. On
+    /// Windows, only containers can finish their work first
     #[arg(long)]
     pub graceful: bool,
 
@@ -122,6 +123,14 @@ mod tests {
     #[test]
     fn the_definition_is_valid() {
         Args::command().debug_assert();
+    }
+
+    #[test]
+    fn zsh_offers_options_after_a_port() {
+        // build.rs corrects this. If this fails after an update of clap_complete, try it in zsh:
+        // "killport 3000 --" and the Tab key.
+        let completions = include_str!(concat!(env!("OUT_DIR"), "/completions/_killport"));
+        assert!(completions.contains("'*:ports -- "), "{completions}");
     }
 
     #[test]

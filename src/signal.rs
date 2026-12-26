@@ -148,6 +148,14 @@ impl FromStr for Signal {
 mod tests {
     use super::*;
 
+    const ENDING_SIGNALS: [Signal; 5] = [
+        Signal::KILL,
+        Signal::TERM,
+        Signal::INT,
+        Signal::QUIT,
+        Signal::ABRT,
+    ];
+
     #[test]
     fn names_can_be_parsed() {
         for name in NAMES {
@@ -157,7 +165,7 @@ mod tests {
             assert_eq!(name["SIG".len()..].parse(), Ok(signal));
             assert_eq!(signal.to_string(), name);
         }
-        for signal in [Signal::KILL, Signal::TERM, Signal::INT, Signal::QUIT] {
+        for signal in ENDING_SIGNALS {
             assert_eq!(signal.name().parse(), Ok(signal));
         }
         for text in ["", "SIG", "SIGNOPE", "SIGSIGKILL", " SIGKILL", "-9"] {
@@ -198,7 +206,7 @@ mod tests {
 
     #[test]
     fn some_signals_end_a_program() {
-        for signal in [Signal::KILL, Signal::TERM, Signal::INT, Signal::QUIT] {
+        for signal in ENDING_SIGNALS {
             assert!(signal.ends_program(), "{signal}");
         }
         for name in ["SIGHUP", "SIGUSR1", "SIGCONT", "SIGSTOP", "SIGWINCH"] {

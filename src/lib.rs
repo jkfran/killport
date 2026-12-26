@@ -45,7 +45,7 @@ pub use signal::{ParseSignalError, Signal};
 pub use system::{Container, Process, Protocol};
 
 use find::{Found, Search};
-use log::{Level, info, log_enabled, warn};
+use log::{Level, debug, log_enabled, warn};
 use std::collections::BTreeSet;
 use std::io::{Error, ErrorKind, Result};
 use system::RealSystem;
@@ -100,11 +100,13 @@ impl Killport {
         Ok(kill::kill(&mut search, &found, options))
     }
 
-    /// Kills only these listeners. They come from [`find`](Self::find).
+    /// Kills only these listeners. They come from [`find`](Self::find). Processes that have
+    /// closed their port since then are left alone.
     ///
-    /// This doesn't check whether something else uses the ports afterwards.
+    /// Returns one result for each of them, in the same order. This doesn't check whether
+    /// something else uses the ports afterwards.
     pub fn kill_listeners(&self, listeners: &[Listener], options: &KillOptions) -> Vec<KillResult> {
-        kill::kill_listeners(&self.system, listeners, options)
+        kill::kill_earlier_ones(&self.system, listeners, options)
     }
 
     fn search<P: Into<PortRange>>(
@@ -127,7 +129,9 @@ impl Killport {
                 search.ignored.join("', '")
             );
         }
-        if log_enabled!(Level::Info) {
+        // These can contain passwords, and programs that use the library often keep the messages
+        // of the level "info" in a file.
+        if log_enabled!(Level::Debug) {
             let pid = |listener: &Listener| match &listener.service {
                 Service::Process(process) => Some(process.pid),
                 _ => None,
@@ -135,7 +139,7 @@ impl Killport {
             let pids: BTreeSet<u32> = found.listeners.iter().filter_map(pid).collect();
             for pid in pids {
                 if let Some(command) = system::command_line(pid) {
-                    info!("PID {pid} is '{command}'");
+                    debug!("PID {pid} is '{command}'");
                 }
             }
         }

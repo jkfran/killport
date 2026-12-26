@@ -30,6 +30,10 @@ detect_target() {
         Linux/s390x) echo "s390x-linux-gnu" ;;
         Darwin/arm64) echo "aarch64-apple-darwin" ;;
         Darwin/x86_64) echo "x86_64-apple-darwin" ;;
+        CYGWIN*/* | MINGW*/* | MSYS*/*)
+            fail "this script is for Linux and macOS, so get the version for Windows from \
+https://github.com/jkfran/killport/releases/latest"
+            ;;
         *) fail "no prebuilt killport for $os on $arch" ;;
     esac
 }

@@ -31,16 +31,46 @@ fn root_can_kill_everything() {
         ..Default::default()
     });
 
+    let advice = common::sudo();
     let expected =
-        format!("Port {port}: In use by a process of user 'root'. Try again with sudo\n");
+        format!("Port {port}: In use by a process of user 'root'. Try again with {advice}\n");
     killport(port).assert(1, "", &expected);
 
-    // The advice has to be right.
-    let output = killport_as_root(&[&port.to_string()]);
+    // The advice has to be right. On macOS, sudo finds killport like the shell does.
+    let killport_as_root = if advice == "sudo" {
+        format!("sudo {}", env!("CARGO_BIN_EXE_killport"))
+    } else {
+        advice
+    };
+    let output = output_of(Command::new("sh").args(["-c", &format!("{killport_as_root} {port}")]));
     let start = format!("Successfully killed process '{}' (PID ", server.name());
     assert!(output.stdout.starts_with(&start), "{output:?}");
     assert_eq!((output.code, output.stderr), (Some(0), String::new()));
     killport(port).assert(2, &format!("No service found using port {port}\n"), "");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs sudo without a password"]
+fn a_port_can_come_from_another_user() {
+    // Any user can open a port, and pass it on to a program of root that accepts such things.
+    // This program opens it as another user itself, which looks the same.
+    let port = free_port();
+    let mut server = Server::with_options(ServerOptions {
+        sockets: &[format!("tcp 127.0.0.1:{port}")],
+        behavior: "opens its ports as another user",
+        with: &["sudo", "-n"],
+        ..Default::default()
+    });
+    let start = format!("Port {port}: In use by process '{}' (PID ", server.name());
+    let reason = "), which got the port from a program of another user. That can be a trick";
+    for mode in ["auto", "process"] {
+        let output = killport_as_root(&[&port.to_string(), "--mode", mode]);
+        assert!(output.stderr.starts_with(&start), "{output:?}");
+        assert!(output.stderr.contains(reason), "{output:?}");
+        assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
+        assert!(server.is_running());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -125,6 +155,36 @@ fn systemd_of_a_user_is_protected() {
     assert_eq!((as_root.code, as_root.stdout.as_str()), (Some(1), ""));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs sudo without a password"]
+fn launchd_is_protected() {
+    // It starts the service with the first connection, and there is none here.
+    let port = free_port();
+    let service = format!(
+        "<plist version=\"1.0\"><dict>
+           <key>Label</key><string>killport-test-{port}</string>
+           <key>ProgramArguments</key><array><string>/bin/sleep</string><string>60</string></array>
+           <key>Sockets</key><dict><key>Listener</key><dict>
+             <key>SockNodeName</key><string>127.0.0.1</string>
+             <key>SockServiceName</key><string>{port}</string>
+           </dict></dict>
+         </dict></plist>"
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("service.plist");
+    std::fs::write(&file, service).unwrap();
+    let launchctl = |action: &str| output_of(Command::new("launchctl").arg(action).arg(&file));
+    let loaded = launchctl("load");
+
+    // This has to be a dry run, because a mistake here could restart the computer.
+    let output = killport_as_root(&[&port.to_string(), "--dry-run"]);
+    launchctl("unload");
+    let start = format!("Port {port}: In use by process 'launchd' (PID 1), which starts a service");
+    assert!(output.stderr.starts_with(&start), "{loaded:?} {output:?}");
+    assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
+}
+
 /// Changes the permission to access the processes of all users. An administrator has it, but
 /// it's normally off. PowerShell turns it on for everything that it starts.
 #[cfg(windows)]
@@ -157,6 +217,40 @@ fn change_debug_privilege(attributes: u32) {
         assert_ne!(result, FALSE);
         CloseHandle(token);
     }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs an administrator"]
+fn rules_for_ports_are_protected() {
+    // Microsoft recommends this for servers in the Windows Subsystem for Linux.
+    let port = free_port().to_string();
+    let netsh = |arguments: String| {
+        let mut command = Command::new("netsh");
+        command.args(["interface", "portproxy"]);
+        output_of(command.args(arguments.split(' ')))
+    };
+    let listen = format!("v4tov4 listenaddress=127.0.0.1 listenport={port}");
+    netsh(format!(
+        "add {listen} connectaddress=127.0.0.1 connectport=9"
+    ));
+    // The service opens the port a moment later.
+    let started = std::time::Instant::now();
+    let mut output = killport(format!("--dry-run {port}"));
+    while output.code == Some(2) && started.elapsed().as_secs() < 20 {
+        output = killport(format!("--dry-run {port}"));
+    }
+    netsh(format!("delete {listen}"));
+
+    let start = format!("Port {port}: In use by process 'svchost.exe' (PID ");
+    assert!(output.stderr.starts_with(&start), "{output:?}");
+    assert!(
+        output
+            .stderr
+            .contains("'netsh interface portproxy show all'"),
+        "{output:?}"
+    );
+    assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
 }
 
 #[cfg(windows)]
@@ -205,8 +299,8 @@ fn administrators_can_kill_services() {
     let output = killport("--dry-run 135");
     let start = "Port 135: In use by process 'svchost.exe' (PID ";
     assert!(output.stderr.starts_with(start), "{output:?}");
-    let end = "), which is a part of Windows\n";
-    assert!(output.stderr.ends_with(end), "{output:?}");
+    let advice = "), which is a part of Windows. 'tasklist /svc /fi \"PID eq ";
+    assert!(output.stderr.contains(advice), "{output:?}");
     assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
 
     // Other users don't have that permission.

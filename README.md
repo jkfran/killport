@@ -23,7 +23,7 @@ Successfully killed process 'node' (PID 4242) listening on port 3000
 - **Reliable** — waits until the port is free, and tells you if it isn't
 - **Careful** — leaves programs alone that merely have an outgoing connection from that port number, and what your system and your containers depend on
 - **List and dry run** — see what uses your ports, or what would be killed
-- **Graceful** — let programs finish their work first, or send any signal
+- **Graceful** — let programs finish their work first, or send any signal (on Windows, only to containers)
 - **Made for scripts** — JSON output and clear exit codes
 - **Cross-platform** — Linux, macOS, and Windows
 - **Shell completions** — for Bash, Zsh, and Fish
@@ -73,7 +73,7 @@ Kill what listens on several ports, on a range of ports, or on the port of a ser
 ```sh
 killport 3000 8080 9090
 killport 3000-3010
-killport postgresql
+killport https
 ```
 
 See what uses your ports. You can also ask for some of them, as in `killport --list 3000-3999`:
@@ -93,7 +93,7 @@ $ killport --dry-run 3000
 Would kill process 'node' (PID 4242) listening on port 3000
 ```
 
-Let programs finish their work first. They get a `SIGTERM`, and only what is still running after 10 seconds gets a `SIGKILL`:
+Let programs finish their work first. They get a `SIGTERM`, and only what is still running after 10 seconds gets a `SIGKILL`. On Windows, this only works for containers, and [everything else](SIGNALS.md#windows) ends immediately:
 
 ```sh
 killport --graceful --timeout 10 8080
@@ -124,12 +124,12 @@ killport --no-fail 8080
 | `-l, --list` | List what uses these ports, or any port, without killing it |
 | `-m, --mode <MODE>` | Look for processes (`process`), containers (`container`), or both (`auto`, the default) |
 | `-s, --signal <SIGNAL>` | The [signal](SIGNALS.md) to send, such as `SIGTERM`, `TERM` or `15` (default: `SIGKILL`) |
-| `--graceful` | Send a `SIGTERM` first, and a `SIGKILL` to what is still running after the timeout |
+| `--graceful` | Send a `SIGTERM` first, and a `SIGKILL` to what is still running after the timeout. On [Windows](SIGNALS.md#windows), only containers can finish their work first |
 | `--timeout <SECONDS>` | How long to wait until everything has stopped, or `0` to not check it (default: 5, or 1 for [signals](SIGNALS.md#what-killport-expects) such as `SIGHUP`) |
 | `--dry-run` | Show what would be killed, without killing it |
 | `--no-fail` | Don't treat it as a failure if nothing uses a port |
 | `--json` | Print the results as [JSON](#json) |
-| `-v, --verbose` | Show what killport does. Repeat it for more details (`-vv`, `-vvv`) |
+| `-v, --verbose` | Show what killport does. Repeat it for more details (`-vv`) |
 | `-q, --quiet` | Don't show warnings. Repeat it to hide errors, too (`-qq`) |
 | `-h, --help` | Show help |
 | `-V, --version` | Show version |
@@ -142,7 +142,9 @@ A port can be a number (`3000` or `:3000`), a range of up to 1024 ports (`3000-3
 |---|---|
 | `0` | It worked |
 | `1` | Something went wrong, or something still uses a port |
-| `2` | Nothing uses one of the ports, or none of a range (unless you use `--no-fail`) |
+| `2` | Nothing uses one of the ports, or a whole range of them (unless you use `--no-fail`) |
+
+If several of these are true, `1` wins over `2`. With `2`, killport has still freed the other ports. Errors and warnings go to stderr.
 
 ### JSON
 
@@ -189,7 +191,7 @@ There is no JSON if killport can't even look at the ports, for example because a
 
 ### How it works
 
-killport kills everything that **listens** on the port. A program that just has an outgoing connection from that port number is left alone (TCP only on Windows, which doesn't report which UDP sockets are connected).
+killport kills everything that **listens** on the port. A program that just has an outgoing connection from that port number is left alone.
 
 If a **container** publishes the port, killport kills the container instead of the process that forwards the port, such as `docker-proxy` or `OrbStack Helper`. If another program uses the same port next to the container, with another address, it's killed as well.
 
@@ -197,10 +199,12 @@ Then killport **waits** until everything has stopped, and checks that the ports 
 
 It refuses to kill some things, and tells you what to do instead:
 
-- **Processes of other users.** You need `sudo` for those, or an Administrator on Windows.
-- **systemd, launchd, and parts of Windows.** They can listen on a port for a service that only starts when it's needed. Killing them can end your session or restart the computer.
-- **What containers depend on**, such as Docker Desktop, or the virtual machine of Colima. Use `--mode process` to kill it anyway.
+- **Processes of other users.** You need `sudo` for those, or an Administrator on Windows. If sudo says that it can't find killport, use `sudo "$(command -v killport)" 3000`.
+- **systemd, launchd, and parts of Windows.** They can listen on a port for a service that only starts when it's needed. Killing them can end your session, stop other services, or restart the computer.
+- **What containers and virtual machines depend on**, such as Docker Desktop, the virtual machine of Colima, WSL, or VirtualBox. Use `--mode process` to kill it anyway.
+- **Programs that could forward the port to a container**, as far as killport can tell. It can also be a program that already had the port, because Colima and OrbStack start the container anyway. Use `--mode process` to kill it.
 - **Containers that share a network**, like those of a Podman pod. It's impossible to tell which one uses the port. Stop the pod instead.
+- **Programs that got the port from another user.** Every user can pass an open port on to a program that accepts such things, and wait until root kills it. Find out what it is before you use `kill`.
 
 ### Container runtimes
 
@@ -224,7 +228,7 @@ killport also works in a container, such as a CI job or a dev container:
 
 - It frees the ports of this container. If it can use the Docker of the host, it ignores the containers of the host, unless you use `--mode container`. It tells you if one of them has the same port.
 - The main process of the container can't be killed from inside. Stop the container instead.
-- Root can only see which ports the processes of other users have if the container was started with `--cap-add SYS_PTRACE`.
+- Root can only see which ports the processes of other users have if the container was started with `--cap-add SYS_PTRACE`. The workers of servers such as nginx are an exception.
 
 ## Library
 

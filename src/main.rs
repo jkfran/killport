@@ -41,11 +41,14 @@ fn main() -> ExitCode {
 fn parse_args() -> Result<Args, clap::Error> {
     let args = Args::try_parse()?;
     if args.graceful && args.timeout.is_some_and(|timeout| timeout.is_zero()) {
-        return Err(Args::command().error(
-            ErrorKind::ArgumentConflict,
+        // Windows can't ask a program to stop, but Docker can.
+        let message = if cfg!(windows) {
+            "with --graceful, the --timeout can't be 0, because containers need time to stop"
+        } else {
             "with --graceful, the --timeout can't be 0, because programs need time to stop.\n\n  \
-             Use --signal SIGTERM --timeout 0 to ask them to stop, without waiting for it",
-        ));
+             Use --signal SIGTERM --timeout 0 to ask them to stop, without waiting for it"
+        };
+        return Err(Args::command().error(ErrorKind::ArgumentConflict, message));
     }
     let mut ranges = args.ports.iter();
     match ranges.find(|ports| ports.count() > cli::MAX_PORTS && !args.list) {
@@ -70,8 +73,11 @@ fn set_up_log(args: &Args) {
         2 => LevelFilter::Debug,
         3.. => LevelFilter::Trace,
     };
+    // The details from other crates include all that Docker says about the containers, even the
+    // passwords in their environment. Nobody expects that, so RUST_LOG has to ask for it.
     env_logger::builder()
-        .filter_level(level)
+        .filter_level(level.min(LevelFilter::Info))
+        .filter_module("killport", level)
         .format(move |buffer, record| {
             let message = output::printable(&record.args().to_string());
             if level <= LevelFilter::Info {

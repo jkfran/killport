@@ -7,6 +7,9 @@ name: Auto Release
 # (AUTO_RELEASE_DEPLOY_KEY secret) so it triggers the normal CI workflow,
 # whose success then triggers the Release workflow (binaries + crates.io).
 #
+# Fixes on main that nobody has released yet are part of it. If there is more
+# than that, such as a new option, someone has to choose the next version.
+#
 # Nothing is released unless the full CI suite passes on the bump commit.
 #
 # There are two jobs, because whoever has the key can push to main. The first one
@@ -89,9 +92,14 @@ jobs:
           # after a day, and skipping would hide that every month.
           if ! gh release view "v$CURRENT" --json tagName > /dev/null 2>&1; then
             BUMPED_AT=$(git log -1 --format=%ct -G"^version = \"$CURRENT\"" -- Cargo.toml)
+            AGE=$(($(date +%s) - BUMPED_AT))
             if grep -qi "^## \[$CURRENT\].*unreleased" CHANGELOG.md; then
+              if [ "$AGE" -gt $((31 * 86400)) ]; then
+                echo "::error::v$CURRENT has been unreleased for more than a month. Give it a date in CHANGELOG.md; until then, users get no updates."
+                exit 1
+              fi
               echo "CHANGELOG.md says that $CURRENT is unreleased; skipping."
-            elif [ $(($(date +%s) - BUMPED_AT)) -gt 86400 ]; then
+            elif [ "$AGE" -gt 86400 ]; then
               echo "::error::v$CURRENT was never released. Check the CI and Release runs on main; nothing ships until it is."
               exit 1
             else
@@ -101,15 +109,23 @@ jobs:
             exit 0
           fi
 
+          # Only what is part of the program matters. A better README can wait.
           NEW_COMMITS=0
           if [ -n "$LAST_TAG" ]; then
-            NEW_COMMITS=$(git rev-list "$LAST_TAG"..HEAD --count)
+            NEW_COMMITS=$(git rev-list "$LAST_TAG"..HEAD --count -- Cargo.toml Cargo.lock build.rs src)
           fi
 
           if [ "$LOCK_CHANGED" = "false" ] && [ "$NEW_COMMITS" -eq 0 ]; then
-            echo "No dependency changes and no commits since $LAST_TAG; nothing to release."
+            echo "The program and its dependencies haven't changed since $LAST_TAG; nothing to release."
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          OTHER_CHANGES=$(awk '/^## \[/ { f = 0 } /^## \[Unreleased\]/ { f = 1 } f && /^### /' CHANGELOG.md \
+            | grep -vE '^### (Dependencies|Fixed|Security)' || true)
+          if [ -n "$OTHER_CHANGES" ]; then
+            echo "::error::CHANGELOG.md has unreleased changes that aren't just fixes. Choose the next version for them; until then, users get no updates."
+            exit 1
           fi
 
           IFS=. read -r MAJOR MINOR PATCH <<< "$CURRENT"
@@ -141,7 +157,7 @@ jobs:
             echo "### Dependencies"
             echo ""
             if [ -n "$LAST_TAG" ]; then
-              git log "$LAST_TAG"..HEAD --pretty='%s' \
+              git log "$LAST_TAG"..HEAD --pretty='%s' -- Cargo.toml Cargo.lock \
                 | grep -iE '^(build|chore)\(deps\)|^bump ' | sed 's/^/- /' || true
             fi
             grep -E '^[[:space:]]+(Updating|Adding|Removing) ' /tmp/cargo-update.log \
@@ -191,8 +207,11 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
           MSRV=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
-          rustup toolchain install "$MSRV" --profile minimal
+          rustup toolchain install "$MSRV" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-pc-windows-msvc
           cargo "+$MSRV" check --all-targets --locked
+          cargo "+$MSRV" check --all-targets --locked --target aarch64-apple-darwin
+          cargo "+$MSRV" check --all-targets --locked --target x86_64-pc-windows-msvc
           cargo audit
 
       - name: Dry run summary

@@ -38,9 +38,13 @@ pub enum Service {
     /// A container that publishes the port.
     Container(Container),
     /// A process that the system doesn't show.
+    #[non_exhaustive]
     Hidden {
         /// The user that it belongs to, if the system tells.
         user: Option<String>,
+        /// The processes that it can be, if there is a hint. Windows only tells who has opened
+        /// the port. If that process has ended, one of those that it had started still uses it.
+        candidates: Vec<Process>,
     },
 }
 
@@ -50,7 +54,8 @@ impl Service {
         match (self, other) {
             (Self::Process(process), Self::Process(other)) => process.is_same(other),
             (Self::Container(container), Self::Container(other)) => container.id == other.id,
-            _ => self == other,
+            (Self::Hidden { user, .. }, Self::Hidden { user: other, .. }) => user == other,
+            _ => false,
         }
     }
 }
@@ -62,8 +67,10 @@ impl fmt::Display for Service {
                 write!(f, "process '{}' (PID {})", process.name, process.pid)
             }
             Service::Container(container) => write!(f, "container '{}'", container.name),
-            Service::Hidden { user: Some(user) } => write!(f, "a process of user '{user}'"),
-            Service::Hidden { user: None } => write!(f, "an unknown process"),
+            Service::Hidden {
+                user: Some(user), ..
+            } => write!(f, "a process of user '{user}'"),
+            Service::Hidden { user: None, .. } => write!(f, "an unknown process"),
         }
     }
 }
@@ -84,6 +91,13 @@ pub enum Refusal {
     ContainerRuntime,
     /// The container shares its network with others, so any of them could use the port.
     SharedNetwork,
+    /// The process got the port from a program of another user. It could be the victim of a
+    /// trick.
+    ForeignPort,
+    /// A container publishes the same port, so this could be a container runtime that killport
+    /// doesn't know. But it can also be a program that had the port before the container.
+    /// [`Mode::Process`] allows to kill it anyway.
+    PossibleForwarder,
 }
 
 impl fmt::Display for Refusal {
@@ -96,6 +110,8 @@ impl fmt::Display for Refusal {
             Refusal::SharedNetwork => {
                 "it shares its network with other containers, so any of them could use the port"
             }
+            Refusal::ForeignPort => "it got the port from a program of another user",
+            Refusal::PossibleForwarder => "it could forward the port to a container",
         })
     }
 }
@@ -216,14 +232,29 @@ impl<'a, S: System> Search<'a, S> {
 
         let mut forwarders = vec![];
         for socket in &sockets {
-            if is_forwarder(socket, &sockets, containers) {
+            let is_forwarder = is_forwarder(socket, &sockets, containers);
+            if is_forwarder {
                 forwarders.push(socket.clone());
-            } else if self.mode != Mode::Container {
+            }
+            // Some container runtimes start a container although a program already has its port.
+            // So the user has to know about everything that doesn't look like a runtime.
+            let is_unlikely = match &socket.owner {
+                Owner::Process(process) => process.role() != Role::ContainerRuntime,
+                Owner::Hidden { is_foreign, .. } => *is_foreign,
+            };
+            if self.mode != Mode::Container && (!is_forwarder || is_unlikely) {
                 let service = match &socket.owner {
                     Owner::Process(process) => Service::Process(process.clone()),
-                    Owner::Hidden { user, .. } => Service::Hidden { user: user.clone() },
+                    Owner::Hidden {
+                        user, candidates, ..
+                    } => Service::Hidden {
+                        user: user.clone(),
+                        candidates: candidates.clone(),
+                    },
                 };
-                let refusal = self.refusal_for(&socket.owner);
+                let refusal = self
+                    .refusal_for(&socket.owner)
+                    .or(is_forwarder.then_some(Refusal::PossibleForwarder));
                 add(
                     &mut listeners,
                     socket.port,
@@ -238,7 +269,7 @@ impl<'a, S: System> Search<'a, S> {
             let (order, user) = match &listener.service {
                 Service::Container(_) => (0, None),
                 Service::Process(process) => (process.pid, None),
-                Service::Hidden { user } => (u32::MAX, user.clone()),
+                Service::Hidden { user, .. } => (u32::MAX, user.clone()),
             };
             (listener.port, order, user)
         });
@@ -266,6 +297,7 @@ impl<'a, S: System> Search<'a, S> {
                 Role::ContainerRuntime => {
                     (self.mode != Mode::Process).then_some(Refusal::ContainerRuntime)
                 }
+                Role::Stranger => Some(Refusal::ForeignPort),
                 Role::OutOfReach => Some(Refusal::NoPermission),
             },
         }
@@ -276,14 +308,15 @@ impl<'a, S: System> Search<'a, S> {
 ///
 /// Another program can use the same port, but with another address, so this has to tell them
 /// apart. The most likely one is a known container runtime. Without root, it can also be
-/// hidden. If there is neither, it's better to suspect all of them than to kill the wrong one.
+/// hidden, and normally belongs to root or to the user. If there is neither, it's better to
+/// suspect all of them than to kill the wrong one.
 fn is_forwarder(socket: &Socket, sockets: &[Socket], containers: &[PublishedContainer]) -> bool {
     let doubt = |socket: &Socket| match &socket.owner {
         Owner::Process(process) => match process.role() {
             Role::ContainerRuntime => 0,
-            Role::Program | Role::System | Role::OutOfReach => 2,
+            Role::Program | Role::System | Role::Stranger | Role::OutOfReach => 2,
         },
-        Owner::Hidden { .. } => 1,
+        Owner::Hidden { is_foreign, .. } => 1 + u8::from(*is_foreign),
     };
     let endpoint = (socket.port, socket.protocol);
     let here = containers
@@ -423,12 +456,24 @@ mod tests {
         });
         assert_eq!(find(&computer, Mode::Auto), [web, node]);
 
-        // This could be a runtime that killport doesn't know yet.
+        // But most runtimes run as root or as the user, so this one could be a program that had
+        // the port before the container was started.
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.hide("mail", tcp(8080));
+        });
+        let mail = "8080/tcp: a process of user 'mail' (NoPermission)";
+        assert_eq!(find(&computer, Mode::Auto), [web, mail]);
+
+        // It's the same here, or it's a runtime that killport doesn't know yet.
         let computer = Computer::new(|now| {
             now.publish("web", [tcp(8080)]);
             now.start(42, "node", [tcp(8080)]);
         });
-        assert_eq!(find(&computer, Mode::Auto), [web]);
+        let possible_forwarder = format!("{node} (PossibleForwarder)");
+        assert_eq!(find(&computer, Mode::Auto), [web, &possible_forwarder]);
+        assert_eq!(find(&computer, Mode::Container), [web]);
+        assert_eq!(find(&computer, Mode::Process), [node]);
 
         // The container only uses UDP.
         let computer = Computer::new(|now| {
@@ -509,6 +554,14 @@ mod tests {
         ];
         assert_eq!(find(&computer, Mode::Auto), expected);
         assert_eq!(find(&computer, Mode::Container), expected);
+
+        // These just use the same port of different addresses.
+        let computer = Computer::new(|now| {
+            now.publish_on("127.0.0.1", "web", [tcp(8080)]);
+            now.publish_on("192.168.1.2", "db", [tcp(8080)]);
+        });
+        let expected = ["8080/tcp: container 'web'", "8080/tcp: container 'db'"];
+        assert_eq!(find(&computer, Mode::Auto), expected);
     }
 
     #[test]
@@ -604,6 +657,25 @@ mod tests {
                 .map(|user| format!("80/tcp: a process of user '{user}' (NoPermission)"));
             assert_eq!(find(&computer, Mode::Auto), expected);
         }
+
+        // It can be impossible to tell more about them.
+        let computer = Computer::new(|now| now.lose(tcp(80)));
+        let expected = "80/tcp: an unknown process (Unknown)";
+        assert_eq!(find(&computer, Mode::Auto), [expected]);
+        assert_eq!(find(&computer, Mode::Process), [expected]);
+
+        // Anyone can pass on a socket.
+        let computer = Computer::new(|now| {
+            now.start(42, "node", [tcp(3000)]);
+            now.start(8, "dbus-daemon", [tcp(3000)]);
+            now.make_stranger(8);
+        });
+        let expected = [
+            "3000/tcp: process 'dbus-daemon' (PID 8) (ForeignPort)",
+            "3000/tcp: process 'node' (PID 42)",
+        ];
+        assert_eq!(find(&computer, Mode::Auto), expected);
+        assert_eq!(find(&computer, Mode::Process), expected);
 
         // Windows shows them, but that doesn't mean that the user can end them.
         let computer = Computer::new(|now| {
