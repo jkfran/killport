@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - If killport runs in a container that can use the Docker of its host, such as a CI job or a dev container, it leaves the containers of the host alone. It used to kill the one with the same port on the host, although that has nothing to do with the port in this container. If you want that, use `--mode container`. killport tells you if there is such a container
 - If killport runs in a container and can't kill its main process, or can't see a process of another user, it says so. It used to report a success, or that nothing was found
+- If killport runs as root in a container, it also kills the workers of servers such as nginx, which run as another user. It used to kill only their main process and report a success, although the workers still used the port
 - A program that uses several of the given ports is reported for each of them. `killport 3000 3001` used to kill it, but then said that nothing was found on the second port and exited with code 2
 - If a process of another user uses the port, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
 - If killport can't find out which ports are in use, that's an error. It used to say that nothing was found

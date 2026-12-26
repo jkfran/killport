@@ -61,13 +61,19 @@ impl Search {
             self.unseen.retain(|id, _| current.contains_key(id));
         }
         for socket in self.unseen.into_values() {
-            let user = User::from_uid(Uid::from_raw(socket.uid)).ok().flatten();
+            let uid = Uid::from_raw(socket.uid);
+            let user = User::from_uid(uid).ok().flatten();
+            let user = user.map_or_else(|| uid.to_string(), |user| user.name);
+            let needs_permission = !can_see_all_processes();
+            // Root can always see its own processes. So if this socket was opened by root, a
+            // process of another user has got it from there.
+            let is_inherited = needs_permission && uid.is_root() && Uid::effective().is_root();
             let socket = Socket {
                 port: socket.port,
                 protocol: socket.protocol,
                 owner: Owner::Hidden {
-                    user: Some(user.map_or_else(|| socket.uid.to_string(), |user| user.name)),
-                    needs_permission: !can_see_all_processes(),
+                    user: (!is_inherited).then_some(user),
+                    needs_permission,
                 },
             };
             if !self.found.contains(&socket) {
@@ -226,7 +232,7 @@ mod tests {
         let on_port = |port| SystemSocket {
             port,
             protocol: Protocol::Tcp,
-            uid: 0,
+            uid: 4_000_000,
         };
         let known = [(1, on_port(80)), (2, on_port(81)), (3, on_port(82))];
         let mut search = Search::new(HashMap::from(known));
@@ -242,7 +248,7 @@ mod tests {
             (
                 81,
                 Owner::Hidden {
-                    user: Some("root".to_string()),
+                    user: Some("4000000".to_string()),
                     needs_permission: !can_see_all_processes(),
                 },
             ),

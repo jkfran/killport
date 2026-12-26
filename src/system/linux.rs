@@ -2,9 +2,10 @@
 
 use super::unix::{Search, SystemSocket};
 use super::{Process, Protocol, Role, Socket, role_of_program};
+use nix::unistd::Uid;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 
 pub(super) use super::unix::{check_signal, signal};
@@ -22,29 +23,44 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
     check_process_ids()?;
 
     let mut search = Search::new(sockets.clone());
-    for entry in fs::read_dir("/proc")?.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        else {
-            continue;
-        };
+    let mut found = |pid, ids: &[u64]| {
+        if let Some(process) = find_process(pid) {
+            for id in ids {
+                search.found(*id, sockets[id].port, sockets[id].protocol, &process);
+            }
+        }
+    };
+    let mut owners = HashMap::new();
+    for pid in list_processes()? {
         // Nothing is found for processes that exit in the meantime, or that this user
         // isn't allowed to look at.
         let ids: Vec<u64> = socket_ids(pid)
             .filter(|id| sockets.contains_key(id))
             .collect();
-        if ids.is_empty() {
-            continue;
+        if !ids.is_empty() {
+            found(pid, &ids);
+            owners.insert(pid, ids);
         }
-        if let Some(process) = find_process(pid) {
-            for id in ids {
-                search.found(id, sockets[&id].port, sockets[&id].protocol, &process);
+    }
+    // In a container, root normally isn't allowed to look at the processes of other users.
+    // Servers such as nginx have workers that run as another user, and use the same sockets.
+    if Uid::effective().is_root() && !can_see_all_processes() {
+        for pid in list_processes()? {
+            let parent = Status::read(pid).and_then(|status| status.forked_from());
+            if let Some(ids) = parent.and_then(|parent| owners.get(&parent))
+                && is_out_of_sight(pid)
+            {
+                found(pid, ids);
             }
         }
     }
     search.finish(|| list_sockets(is_wanted))
+}
+
+/// Lists the IDs of all processes.
+fn list_processes() -> Result<impl Iterator<Item = u32>> {
+    let entries = fs::read_dir("/proc")?.flatten();
+    Ok(entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok()))
 }
 
 /// Lists the sockets that listen on the wanted ports, with their inodes.
@@ -60,7 +76,7 @@ fn list_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<HashMap<u64, SystemSo
         let table = match fs::read_to_string(&path) {
             Ok(table) => table,
             // It doesn't exist if IPv6 is turned off.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.ends_with('6') => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound && path.ends_with('6') => continue,
             Err(e) => {
                 return Err(Error::new(
                     e.kind(),
@@ -136,6 +152,13 @@ fn socket_ids(pid: u32) -> impl Iterator<Item = u64> {
     })
 }
 
+/// Whether this user isn't allowed to see which sockets the process has.
+fn is_out_of_sight(pid: u32) -> bool {
+    // The system asks for the same permission for all links in this folder.
+    let link = fs::read_link(format!("/proc/{pid}/cwd"));
+    link.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+}
+
 /// Whether this user can see which sockets the processes of all others have.
 ///
 /// In a container, not even root can, unless the container has this capability.
@@ -203,6 +226,8 @@ struct Status {
     /// The name of the main thread, which can be different from the one of the program.
     name: String,
     state: char,
+    parent: u32,
+    flags: u64,
     threads: u64,
     /// In clock ticks after the system was started.
     started: u64,
@@ -224,15 +249,31 @@ impl Status {
         Some(Self {
             name: name.to_string(),
             state: field(3)?.chars().next()?,
+            parent: field(4)?.parse().ok()?,
+            flags: field(9)?.parse().ok()?,
             threads: field(20)?.parse().ok()?,
             started: field(22)?.parse().ok()?,
         })
+    }
+
+    /// Returns the parent if this process is a copy of it, because it hasn't started another
+    /// program since then. It has the same files and sockets then, unless it closed them.
+    ///
+    /// The main process of a container can't be killed from inside, and it would replace its
+    /// workers. So they don't count.
+    fn forked_from(&self) -> Option<u32> {
+        const PF_FORKNOEXEC: u64 = 0x40;
+        (self.flags & PF_FORKNOEXEC != 0 && self.parent > 1).then_some(self.parent)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn listening_sockets_are_recognized() {
@@ -257,12 +298,14 @@ mod tests {
     #[test]
     fn status_can_be_parsed() {
         let status = |name: &str| {
-            format!("4242 ({name}) S 1 4242 4242 0 -1 4194560 1 0 0 0 7 3 0 0 20 0 11 0 98765 1 2")
+            format!("4242 ({name}) S 17 4242 4242 0 -1 4194560 1 0 0 0 7 3 0 0 20 0 11 0 98765 1 2")
         };
         for name in ["node", "a b", "x) R 1 (y", ""] {
             let expected = Status {
                 name: name.to_string(),
                 state: 'S',
+                parent: 17,
+                flags: 4194560,
                 threads: 11,
                 started: 98765,
             };
@@ -270,5 +313,41 @@ mod tests {
         }
         assert_eq!(Status::parse(""), None);
         assert_eq!(Status::parse("4242 (node) S 1 4242"), None);
+    }
+
+    #[test]
+    fn workers_are_recognized() {
+        // The brackets start a copy of the shell, and `cat` replaces another one. Both end when
+        // the input is closed.
+        let script = "exec 3<&0; (read -r line <&3) & echo $!; cat <&3 & echo $!; wait";
+        let mut shell = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
+        let mut next_pid = || lines.next().unwrap().unwrap().parse().unwrap();
+        let (copy, cat): (u32, u32) = (next_pid(), next_pid());
+
+        let started = Instant::now();
+        while Status::read(cat).unwrap().name != "cat" {
+            assert!(started.elapsed().as_secs() < 10, "It doesn't start");
+            sleep(Duration::from_millis(10));
+        }
+        let parent = |pid| Status::read(pid).unwrap().forked_from();
+        assert_eq!(parent(copy), Some(shell.id()));
+        assert_eq!(parent(cat), None);
+        assert!(!is_out_of_sight(copy));
+
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
+        // It isn't there anymore, which is something else.
+        assert!(!is_out_of_sight(copy));
+
+        let mut status = Status::parse("42 (nginx) S 17 1 1 0 -1 64 0 0 0 0 0 0 0 0 0 0 1 0 5");
+        assert_eq!(status.as_ref().unwrap().forked_from(), Some(17));
+        status.as_mut().unwrap().parent = 1;
+        assert_eq!(status.unwrap().forked_from(), None);
     }
 }

@@ -362,8 +362,13 @@ mod inside {
 
     /// Returns a script that starts a server with this command, and waits for it.
     fn serve(command: &str, port: u16) -> String {
-        let is_listening = format!("/killport --mode process --list {port} > /dev/null 2>&1");
-        format!("{command} & until {is_listening}; do sleep 0.1; done")
+        let is_listening = format!("/killport --mode process --list {port}");
+        format!("{command} & {}", wait_for(&is_listening))
+    }
+
+    /// Returns a script that repeats a command until it succeeds, but not forever.
+    fn wait_for(command: &str) -> String {
+        format!("for i in $(seq 100); do {command} > /dev/null 2>&1 && break; sleep 0.1; done")
     }
 
     #[test]
@@ -418,6 +423,30 @@ mod inside {
                         a container, so it can only be killed from outside\n";
         output.assert(1, "", expected);
         assert!(container.is_running());
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn workers_of_other_users_are_killed_too() {
+        // This nginx has one process of root, which can't see that the other one, of the user
+        // nginx, uses the same socket. It exists as soon as there is an answer.
+        let config = "worker_processes 1; events {} http { server { listen 80; return 200; } }";
+        let is_answering = wait_for("wget -O - http://127.0.0.1");
+        let start = format!(
+            "echo '{config}' > /tmp/config; nginx -c /tmp/config > /dev/null 2>&1; {is_answering}"
+        );
+        let output = run_in_container(&[], &format!("{start}; /killport 80"));
+        let lines = output.stdout.lines();
+        let start_of_line = "Successfully killed process 'nginx' (PID ";
+        let killed = lines.filter(|line| line.starts_with(start_of_line)).count();
+        assert_eq!((output.code, killed), (Some(0), 2), "{output:?}");
+        assert_eq!(output.stderr, "");
+
+        // Without the first one, there is no sign of who uses the port.
+        let script = format!("{start}; pkill -KILL -o nginx; /killport 80");
+        let expected = "Port 80: In use by an unknown process. In a container, root can only see \
+                        it with the capability SYS_PTRACE\n";
+        run_in_container(&[], &script).assert(1, "", expected);
     }
 
     #[test]
