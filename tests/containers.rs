@@ -7,6 +7,7 @@ mod common;
 
 use common::{Output, Server, ServerOptions, free_port, killport, open, output_of};
 use serde_json::{Value, json};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::thread::sleep;
@@ -24,8 +25,7 @@ struct Container {
 }
 
 impl Container {
-    /// Starts a container, and waits until it answers on `port`. `options` are the ones of
-    /// `docker run`.
+    /// Starts a container. `options` are the ones of `docker run`.
     fn start(port: u16, options: &[&str]) -> Self {
         Self::with_command(port, options, &[])
     }
@@ -40,10 +40,11 @@ impl Container {
         container
     }
 
-    /// Waits until it answers on this port.
+    /// Waits until nginx answers on this port. Before that, signals would reach a script that
+    /// ignores them.
     fn wait_for(self, port: u16) -> Self {
         let started = Instant::now();
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        while !is_answering(port).unwrap_or_default() {
             assert!(started.elapsed().as_secs() < 20, "It doesn't answer");
             sleep(Duration::from_millis(50));
         }
@@ -63,6 +64,17 @@ impl Container {
     fn is_running(&self) -> bool {
         self.inspect("{{.State.Running}}") == "true"
     }
+}
+
+/// Whether a web server answers on this port. It isn't enough that a connection is possible,
+/// because Docker accepts those even if the container doesn't.
+fn is_answering(port: u16) -> io::Result<bool> {
+    let mut connection = TcpStream::connect(("127.0.0.1", port))?;
+    connection.set_read_timeout(Some(Duration::from_secs(1)))?;
+    connection.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    let mut answer = String::new();
+    connection.read_to_string(&mut answer)?;
+    Ok(answer.starts_with("HTTP/"))
 }
 
 impl Drop for Container {
