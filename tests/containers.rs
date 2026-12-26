@@ -84,6 +84,11 @@ impl Container {
     }
 }
 
+/// Whether the tests use Podman.
+fn is_podman() -> bool {
+    run("docker", &["version"]).stdout.contains("Podman")
+}
+
 /// Whether there is a Docker that killport finds without any settings.
 #[cfg(unix)]
 fn is_docker_running() -> bool {
@@ -340,7 +345,7 @@ fn a_check_of_the_health_can_be_running() {
 #[test]
 #[ignore = "needs Docker"]
 fn containers_can_share_a_network() {
-    if !run("docker", &["version"]).stdout.contains("Podman") {
+    if !is_podman() {
         eprintln!("skipping: Docker only lists the port for one of them");
         return;
     }
@@ -457,7 +462,7 @@ mod inside {
 
         // It's the right port if killport uses the network of the host. Rootless Podman doesn't
         // tell that.
-        if !run("docker", &["version"]).stdout.contains("Podman") {
+        if !is_podman() {
             let script = format!("/killport {port} --dry-run");
             let expected = format!("Would kill {service} listening on port {port}\n");
             run_in_container(&["--network", "host"], &script).assert(0, &expected, "");
@@ -529,9 +534,9 @@ mod inside {
 #[test]
 #[ignore = "needs Docker"]
 fn a_docker_context_can_be_a_leftover() {
-    // With `DOCKER_HOST`, the tests use Podman, which killport finds if Docker isn't running.
-    // Without it, they can use one that has another socket, such as Colima.
-    if std::env::var_os("DOCKER_HOST").is_some() == is_docker_running() {
+    // Without any settings, killport uses the default Docker, or Podman if there is none.
+    let has_setting = std::env::var_os("DOCKER_HOST").is_some();
+    if has_setting != is_podman() || is_podman() == is_docker_running() {
         eprintln!("skipping: killport would use another Docker than the tests");
         return;
     }
