@@ -1,35 +1,54 @@
 # Contributing to killport
 
-Thank you for considering a contribution to the killport project! We appreciate your help in making our project better. This document will guide you through the process of contributing to the killport project.
+Thank you for considering a contribution to killport! Please read our [Code of Conduct](CODE_OF_CONDUCT.md) first.
 
-## Code of Conduct
+## Reporting bugs or requesting features
 
-Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md) to ensure a welcoming and inclusive environment for all contributors.
+- Check the existing [issues](https://github.com/jkfran/killport/issues). If there is one that matches, add a comment or a reaction to it.
+- Otherwise, create a new one. For a bug, include what `killport --version` and `killport --dry-run -vv <port>` print, and your operating system. Look at the output first: it contains the command lines of programs, which can have passwords in them.
+- Report security problems [in private](SECURITY.md).
 
-## Reporting Bugs or Requesting Features
+## Contributing code
 
-- Before submitting a bug report or feature request, please check the existing [issues](https://github.com/jkfran/killport/issues) to avoid duplicates.
-- If you find an existing issue that matches your problem or request, feel free to comment on it or add a reaction.
-- If there is no existing issue, please create a new one with a clear description and steps to reproduce the bug or a detailed explanation of the requested feature.
+1. Fork the repository, and create a branch for your change.
+2. Make your change, and add tests for it.
+3. Run the checks below.
+4. Describe the change in [CHANGELOG.md](CHANGELOG.md) if users will notice it.
+5. Open a pull request that says what changes, and why.
 
-## Contributing Code
+You need Rust 1.88 or newer.
 
-1. Fork the repository on GitHub.
-2. Clone your fork and create a new branch for your feature or bugfix.
-   (use `git clone` and `git checkout -b your-feature-branch` commands)
-3. Make your changes, following our coding guidelines.
-4. Add tests for your changes and ensure all tests pass.
-   (use `cargo test` command)
-5. Commit your changes, following our commit message guidelines.
-   (use `git commit -m "Your commit message"` command)
-6. Push your changes to your fork.
-   (use `git push origin your-feature-branch` command)
-7. Create a pull request through the GitHub interface.
+### Where things are
 
-## Pull Request Process
+| Path | What it does |
+|---|---|
+| `src/main.rs`, `src/cli.rs`, `src/output.rs` | The command: its options, and what it prints |
+| `src/lib.rs` | The library that the command uses |
+| `src/find.rs` | Decides what uses a port, and whether killport may kill it |
+| `src/kill.rs` | Kills it, and checks whether that worked |
+| `src/system/` | Everything that is different on Linux, macOS, and Windows, and Docker |
+| `src/system/fake.rs` | A simulated computer for the tests of `find.rs` and `kill.rs` |
+| `build.rs` | Writes the shell completions and the man page |
 
-1. Ensure that your pull request includes a clear and concise description of your changes.
-2. Make sure your code adheres to our coding guidelines and passes all tests.
-3. Be prepared for feedback from the maintainers and be open to making changes if needed.
+### Checks
 
-We will review your pull request and provide feedback or merge your changes. Please be patient, as reviewing and testing changes can take time. We appreciate your contribution and will do our best to process it as quickly as possible.
+```sh
+cargo fmt
+cargo clippy --all-targets
+cargo test
+```
+
+The tests start their own servers on free ports between 20000 and 29999, and only kill those.
+
+Some tests need more than Rust, so they only run if you ask for them:
+
+```sh
+# Needs Docker, or Podman with a `docker` command that uses it
+docker pull nginx:alpine
+cargo test --test containers -- --ignored
+
+# Needs Linux or macOS, and sudo without a password
+cargo test --test permissions -- --ignored
+```
+
+If you can't run all of this, don't worry. For each pull request, all tests run on Linux, macOS, and Windows, once a maintainer has approved that.

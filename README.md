@@ -11,14 +11,22 @@ A command-line tool to kill processes and containers running on specified ports.
 
 </div>
 
+```console
+$ killport 3000
+Successfully killed process 'node' (PID 4242) listening on port 3000
+```
+
 ## Features
 
-- Kill processes and containers by port number (single or multiple ports)
-- **Container runtime support** — works with Docker, OrbStack, Podman, Colima, and any OCI-compatible runtime
-- **Dry-run mode** — preview what would be killed without doing it
-- **Signal control** — send any signal (SIGTERM, SIGKILL, SIGINT, etc.)
-- **Shell completions** — built-in support for bash, zsh, and fish
+- **Easy to use** — give it a port, several ports, a range, or the name of a service
+- **Containers** — works with Docker, OrbStack, Podman, Colima, and everything else that has Docker's API
+- **Reliable** — waits until the port is free, and tells you if it isn't
+- **Careful** — leaves programs alone that merely have an outgoing connection from that port number, and what your system and your containers depend on
+- **List and dry run** — see what uses your ports, or what would be killed
+- **Graceful** — let programs finish their work first, or send any signal
+- **Made for scripts** — JSON output and clear exit codes
 - **Cross-platform** — Linux, macOS, and Windows
+- **Shell completions** — for Bash, Zsh, and Fish
 
 ## Installation
 
@@ -44,48 +52,66 @@ Add `$HOME/.local/bin` to your `PATH` if it's not already there.
 
 ### Binary releases
 
-Download pre-built binaries from the [releases page](https://github.com/jkfran/killport/releases). Each release includes shell completions and a man page. The Linux binaries are static: they don't use the system's C library, so they run on old distributions and on Alpine too (except on s390x, which needs glibc 2.34 or newer).
+Download pre-built binaries from the [releases page](https://github.com/jkfran/killport/releases). Each release includes shell completions, a man page, and a file with the checksums. The Linux binaries are static: they don't use the system's C library, so they run on old distributions and on Alpine too (except on s390x, which needs glibc 2.34 or newer).
 
 ## Usage
 
 ```sh
-killport [OPTIONS] <ports>...
+killport [OPTIONS] [PORT]...
 ```
 
 ### Examples
 
-Kill whatever is using port 8080:
+Kill whatever listens on port 8080:
 
 ```sh
 killport 8080
 ```
 
-Kill multiple ports at once:
+Kill what listens on several ports, on a range of ports, or on the port of a service:
 
 ```sh
 killport 3000 8080 9090
+killport 3000-3010
+killport postgresql
 ```
 
-Send SIGTERM instead of SIGKILL:
+See what uses your ports. You can also ask for some of them, as in `killport --list 3000-3999`:
+
+```console
+$ killport --list
+PORT   PROTOCOL  TYPE       PID      NAME
+3000   tcp       process    4242     node
+5432   tcp       container  -        shop-db
+8080   tcp       process    -        (a process of user 'root')
+```
+
+See what would be killed:
+
+```console
+$ killport --dry-run 3000
+Would kill process 'node' (PID 4242) listening on port 3000
+```
+
+Let programs finish their work first. They get a `SIGTERM`, and only what is still running after 10 seconds gets a `SIGKILL`:
 
 ```sh
-killport -s sigterm 8080
+killport --graceful --timeout 10 8080
 ```
 
-Dry run — see what would be killed:
+Send another [signal](SIGNALS.md) than `SIGKILL`:
 
 ```sh
-killport --dry-run 8080
-# Would kill process 'node' listening on port 8080
+killport --signal SIGINT 8080
 ```
 
-Kill only containers (skip native processes):
+Kill only containers:
 
 ```sh
 killport --mode container 8080
 ```
 
-Suppress exit code 2 when nothing is found (useful in scripts):
+Free a port in a script, and don't fail if nothing uses it:
 
 ```sh
 killport --no-fail 8080
@@ -93,38 +119,86 @@ killport --no-fail 8080
 
 ### Options
 
-| Flag | Description |
+| Option | Description |
 |---|---|
-| `-m, --mode <MODE>` | Target mode: `auto` (default), `process`, or `container` |
-| `-s, --signal <SIG>` | Signal to send (default: `SIGKILL`). See [supported signals](SIGNALS.md) |
-| `--dry-run` | Preview what would be killed without terminating anything |
-| `--no-fail` | Exit 0 even when no matching process or container is found |
-| `-v, --verbose` | Increase verbosity (repeat for more: `-vv`, `-vvv`) |
-| `-q, --quiet` | Decrease verbosity (repeat for less: `-qq`) |
+| `-l, --list` | List what uses these ports, or any port, without killing it |
+| `-m, --mode <MODE>` | Look for processes (`process`), containers (`container`), or both (`auto`, the default) |
+| `-s, --signal <SIGNAL>` | The [signal](SIGNALS.md) to send, such as `SIGTERM`, `TERM` or `15` (default: `SIGKILL`) |
+| `--graceful` | Send a `SIGTERM` first, and a `SIGKILL` to what is still running after the timeout |
+| `--timeout <SECONDS>` | How long to wait until everything has stopped (default: 5) |
+| `--dry-run` | Show what would be killed, without killing it |
+| `--no-fail` | Don't treat it as a failure if nothing uses a port |
+| `--json` | Print the results as [JSON](#json) |
+| `-v, --verbose` | Show what killport does. Repeat it for more details (`-vv`, `-vvv`) |
+| `-q, --quiet` | Don't show warnings. Repeat it to hide errors, too (`-qq`) |
 | `-h, --help` | Show help |
 | `-V, --version` | Show version |
+
+A port can be a number (`3000` or `:3000`), a range of up to 1024 ports (`3000-3010`), or a name from your system's list of services, which is `/etc/services` on Linux and macOS. With `--list`, a range can have any size.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | Target(s) found and killed (or `--no-fail` was used) |
-| `1` | Error: a target is still running, belongs to another user, etc. |
-| `2` | No matching process or container found on at least one of the ports |
+| `0` | It worked |
+| `1` | Something went wrong, or something still uses a port |
+| `2` | Nothing uses one of the ports, or none of a range (unless you use `--no-fail`) |
+
+### JSON
+
+With `--json`, killport prints an array with an object for everything it has found on each port:
+
+```json
+[
+  {
+    "port": 3000,
+    "protocols": [
+      "tcp"
+    ],
+    "type": "process",
+    "name": "node",
+    "pid": 4242,
+    "status": "killed",
+    "error": null
+  }
+]
+```
+
+| Field | Value |
+|---|---|
+| `port` | The port |
+| `protocols` | One or more of `tcp`, `udp` and `sctp` |
+| `type` | `process` or `container` |
+| `name` | The name of the program or container, or `null` if the system doesn't tell |
+| `pid` | The process ID, or `null` for containers and if the system doesn't tell |
+| `status` | What happened to it, see below |
+| `error` | What went wrong, or `null` |
+
+| Status | Meaning |
+|---|---|
+| `listening` | It listens on the port (`--list`) |
+| `would_kill`, `would_signal` | It would get a signal (`--dry-run`) |
+| `killed` | It's gone |
+| `signaled` | It got the signal and is still running, which is fine for [this signal](SIGNALS.md#what-killport-expects) |
+| `stopped_listening` | It has closed the port, but is still running |
+| `failed` | It still uses the port, and `error` says why |
+
+There is no JSON if killport can't even look at the ports, for example because an option is wrong. The exit code is `1` then, and the message goes to stderr.
 
 ### How it works
 
-In **auto mode** (default), killport:
+killport kills everything that **listens** on the port. A program that just has an outgoing connection from that port number is left alone (TCP only on Windows, which doesn't report which UDP sockets are connected).
 
-1. Checks if a container runtime is available
-2. If containers are found on the port, kills only the containers (port forwarder processes like `docker-proxy` or `OrbStack Helper` are automatically skipped)
-3. If no containers are found, falls back to killing native processes, but not the ones that containers or virtual machines depend on, such as Docker Desktop
+If a **container** publishes the port, killport kills the container instead of the process that forwards the port, such as `docker-proxy` or `OrbStack Helper`. If another program uses the same port next to the container, with another address, it's killed as well.
 
-Use `--mode process` or `--mode container` to target only one type.
+Then killport **waits** until everything has stopped, and checks that the ports are free. If something is still running after 5 seconds, or something else has taken over the port, it tells you and exits with `1`.
 
-killport waits until everything it killed has exited, so the port is free when it's done. If something is still running after 5 seconds, it tells you. Some [signals](SIGNALS.md) aren't meant to end a program, so killport just sends those.
+It refuses to kill some things, and tells you what to do instead:
 
-Only processes listening on the port are killed. A program that just has an outgoing connection from that port number is left alone (TCP only on Windows, which doesn't report which UDP sockets are connected).
+- **Processes of other users.** You need `sudo` for those, or an Administrator on Windows.
+- **systemd, launchd, and parts of Windows.** They can listen on a port for a service that only starts when it's needed. Killing them can end your session or restart the computer.
+- **What containers and virtual machines depend on**, such as Docker Desktop. Use `--mode process` to kill it anyway.
+- **Containers that share a network**, like those of a Podman pod. It's impossible to tell which one uses the port. Stop the pod instead.
 
 ### Container runtimes
 
@@ -137,7 +211,31 @@ systemctl --user enable --now podman.socket
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 ```
 
-The containers of a Podman pod share their ports, so killport can't tell which one uses a port and kills none of them. Use `podman pod stop` instead.
+## Library
+
+killport is also a Rust library. Turn off the default features, which are for the command:
+
+```toml
+[dependencies]
+killport = { version = "2.1", default-features = false, features = ["containers"] }
+```
+
+```rust,no_run
+use killport::{KillOptions, Killport, Mode};
+
+fn main() -> std::io::Result<()> {
+    let killport = Killport::new()?;
+    for result in killport.kill([3000], Mode::Auto, &KillOptions::default())? {
+        match result.result {
+            Ok(_) => println!("{} doesn't use the port anymore", result.listener.service),
+            Err(error) => println!("{} still does: {error}", result.listener.service),
+        }
+    }
+    Ok(())
+}
+```
+
+See the [documentation](https://docs.rs/killport) for the rest.
 
 ## Shell completions
 

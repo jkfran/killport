@@ -9,25 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.1.0] - Unreleased
 
+### Added
+- `--list` shows what uses your ports, or just some of them, without killing it
+- `--json` prints the results as JSON for scripts. It also works with `--list` and `--dry-run`
+- `--graceful` lets programs finish their work first. They get a `SIGTERM`, and only what is still running after a while gets a `SIGKILL`
+- `--timeout` sets how long killport waits until everything has stopped
+- A port can be written as `:3000`, as a range such as `3000-3010`, or as the name of a service such as `postgresql` ([#7](https://github.com/jkfran/killport/issues/7))
+- A signal can be written as `TERM` or `15`, too
+- Releases have a file with the checksums of all downloads, `SHA256SUMS`
+
+### Changed
+- killport waits until everything it killed has stopped, so the port is free when it's done. If something is still running after 5 seconds, or if something else has taken over the port, that's an error with exit code 1. It used to say "Successfully killed" right after sending the signal
+- If another program uses the same port as a container, with another address, killport kills both. It used to kill the container without mentioning the program
+- The messages have the name and process ID of a program. On Linux, they used to have the whole command line, which can contain passwords. You can still see it with `--verbose`
+- Wrong options lead to exit code 1 instead of 2, because 2 means that nothing uses a port
+- Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill. On Windows, which can't send them, they are an error. killport used to end the program there, no matter what the signal was, or whether it even exists
+- killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
+- Unless you use `--mode process`, killport doesn't kill what containers or virtual machines depend on, such as Docker Desktop, the port forwarders of Podman, or the `ssh` that forwards all ports for Colima
+- If systemd or launchd listens on a port for a service that starts when it's needed, such as SSH, killport tells you to stop the service. It used to send them the signal, which can end everything that a user runs or, as root, restart the computer
+- The downloads are about half as large
+- Building killport needs Rust 1.88 or newer (it was 1.86)
+
 ### Fixed
 - A program that uses several of the given ports is reported for each of them. `killport 3000 3001` used to kill it, but then said that nothing was found on the second port and exited with code 2
-- killport no longer says "Successfully killed" while the program is still running. It waits up to 5 seconds until the program has exited, so the port is free when killport is done. If the program still uses the port after that, it's an error with exit code 1
-- If a port is in use by a process of another user, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
+- If a process of another user uses the port, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
+- If killport can't find out which ports are in use, that's an error. It used to say that nothing was found
+- If one process on a port can't be killed, the others still are
 - killport no longer hangs if Docker doesn't respond. It gives up after 5 seconds and continues with processes, unless you use `--mode container`
 - Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. The containers of a pod share their ports, so killport tells you to stop those yourself
 - On macOS, killport finds programs whose name is long and contains letters such as `é` or `語`. It used to say that nothing was found if macOS had cut the name within such a letter
 
-### Changed
-- Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill
-- killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
-- In auto mode, killport doesn't kill processes that containers or virtual machines depend on, such as Docker Desktop, the port forwarders of Podman, or the `ssh` that forwards all ports for Colima. Use `--mode process` if you want that
-- If a port is held by `systemd` or `launchd` for a service that starts on demand, such as SSH, killport tells you to stop the service. It used to send them the signal, which can end everything that a user runs or, as root, reboot the system
-- If a process on a port can't be killed, the others on that port still are
-- Building killport needs Rust 1.88 or newer (it was 1.86)
+### Library
+- The interface is new, because the old one had no way to tell what really happened. It has two main functions: `find` returns what uses some ports, and `kill` returns what happened to it
+- To switch, replace `Killport::with_real_deps()` with `Killport::new()`, `find_target_killables` with `find`, and `kill_service_by_port` with `kill`. If you only want to kill some of the things that `find` returns, use `kill_listeners` instead of `Killable::kill`
+- It no longer brings the dependencies of the command line if you turn off the default features. Finding containers is a feature too, `containers`
 
 ### Dependencies
 - Updated every direct dependency to its latest version, including bollard 0.22, libproc 0.15, nix 0.32 and windows-sys 0.101. Indirect ones are as new as the crates that use them allow
-- Turned off features that killport doesn't use, which leaves 142 packages instead of 181
+- killport has 131 direct and indirect dependencies now, instead of 181
 
 ## [2.0.4] - 2026-12-25
 

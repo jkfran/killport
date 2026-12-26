@@ -134,6 +134,12 @@ impl Killport {
     }
 }
 
+/// This makes sure that the example in the README compiles. It has to be a `no_run` one,
+/// because it would kill something.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 #[cfg(test)]
 mod tests {
     use super::*;

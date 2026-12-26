@@ -1,73 +1,49 @@
-# Supported Signals
+# Signals
 
-killport supports the following signals via the `-s, --signal` flag. The default is `SIGKILL`.
+killport sends a `SIGKILL`, unless you choose another signal with `--signal`:
 
-## Gentle Signals
+```sh
+killport --signal SIGTERM 8080
+```
 
-These signals can generally be caught and handled by processes for graceful shutdown.
-
-| Signal | Description |
-|---|---|
-| `SIGTERM` | Termination signal (graceful shutdown) |
-| `SIGINT` | Interrupt from keyboard (Ctrl+C) |
-| `SIGHUP` | Hangup — terminal closed or parent process died |
-| `SIGUSR1` | User-defined signal 1 |
-| `SIGUSR2` | User-defined signal 2 |
-| `SIGCONT` | Continue if stopped |
-| `SIGALRM` | Timer signal |
-| `SIGVTALRM` | Virtual timer expired |
-| `SIGPROF` | Profiling timer expired |
-| `SIGWINCH` | Window size change |
-| `SIGURG` | Urgent condition on socket |
-| `SIGCHLD` | Child status has changed |
-| `SIGIO` | I/O now possible |
-| `SIGPIPE` | Broken pipe (write to pipe with no readers) |
-| `SIGPWR` | Power failure |
-| `SIGSYS` | Bad argument to routine |
-
-## Disruptive Signals
-
-These signals are harder to handle and often terminate the process abruptly or produce a core dump.
-
-| Signal | Description |
-|---|---|
-| `SIGQUIT` | Quit from keyboard and dump core |
-| `SIGABRT` | Abort signal from `abort()` |
-| `SIGTSTP` | Stop typed at terminal |
-| `SIGTTIN` | Terminal input for background process |
-| `SIGTTOU` | Terminal output for background process |
-| `SIGSTOP` | Stop process (cannot be caught) |
-| `SIGSEGV` | Invalid memory reference |
-| `SIGBUS` | Bus error (bad memory access) |
-| `SIGFPE` | Floating-point exception |
-| `SIGILL` | Illegal instruction |
-| `SIGTRAP` | Trace/breakpoint trap |
-
-## Definitive Signals
-
-Cannot be caught or ignored.
-
-| Signal | Description |
-|---|---|
-| `SIGKILL` | Kill signal — immediate, unconditional termination |
+You can also write `sigterm`, `TERM` or `15`. Only the numbers 1, 2, 3, 6, 9, 14 and 15 work, because the others can mean something else on another system.
 
 ## What killport expects
 
-`SIGKILL`, `SIGTERM`, `SIGINT`, `SIGQUIT` and `SIGABRT` are meant to end a program. killport waits up to 5 seconds until it has exited, and reports an error if it's still running.
+These signals are meant to end a program. killport waits up to 5 seconds until it has exited, and it's an error if the program still uses the port then. You can change that with `--timeout`.
 
-Programs can use the other signals for something else. Many servers reload their configuration when they get a `SIGHUP`, for example. If the program is still running a second later, killport just reports that it sent the signal.
+| Signal | Description |
+|---|---|
+| `SIGKILL` | Ends the program immediately. It can't be ignored |
+| `SIGTERM` | Asks the program to stop, so that it can finish its work first |
+| `SIGINT` | What Ctrl+C sends |
+| `SIGQUIT` | What Ctrl+\\ sends. Many programs write down their state for debugging |
+| `SIGABRT` | What a program sends itself when something is wrong |
 
-## Usage
+`--graceful` combines two of them: a `SIGTERM` first, and a `SIGKILL` if the program is still running after the timeout. Containers can be set up to stop with another signal than `SIGTERM`, and `--graceful` respects that.
 
-```sh
-# Graceful termination
-killport -s sigterm 8080
+Programs can use all other signals for something else. Many servers reload their configuration when they get a `SIGHUP`, for example. If the program is still running a second later, killport just reports that it sent the signal.
 
-# Immediate kill (default)
-killport -s sigkill 8080
+| Signal | Description |
+|---|---|
+| `SIGHUP` | The terminal was closed, or: reload the configuration |
+| `SIGUSR1`, `SIGUSR2` | Whatever the program wants them to mean |
+| `SIGSTOP` | Pauses the program. It can't be ignored |
+| `SIGTSTP` | What Ctrl+Z sends |
+| `SIGCONT` | Continues a program that was paused |
+| `SIGTTIN`, `SIGTTOU` | A program in the background uses the terminal |
+| `SIGWINCH` | The size of the terminal has changed |
+| `SIGPIPE` | Nobody reads the output anymore |
+| `SIGCHLD` | A child process has stopped |
+| `SIGURG`, `SIGIO` | There is news about a socket or file |
+| `SIGALRM`, `SIGVTALRM`, `SIGPROF` | A timer has run out |
+| `SIGXCPU`, `SIGXFSZ` | The program has used too much processor time, or has written a file that is too large |
+| `SIGSEGV`, `SIGBUS` | Wrong use of memory |
+| `SIGFPE`, `SIGILL`, `SIGSYS` | Wrong calculation, instruction, or system call |
+| `SIGTRAP` | Used by debuggers |
+| `SIGPWR`, `SIGSTKFLT` | Power failure, unused (only on Linux) |
+| `SIGEMT`, `SIGINFO` | Unused, what Ctrl+T sends (only on macOS) |
 
-# Interrupt
-killport -s sigint 8080
-```
+## Windows
 
-> **Note**: Signal availability varies by platform. Not all signals are available on Windows.
+Windows has no signals. The signals that are meant to end a program end it immediately, without letting it finish its work, so `--graceful` makes no difference for processes. The other ones are an error. Linux containers get all signals, even on Windows.
