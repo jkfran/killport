@@ -3,11 +3,12 @@
 mod common;
 
 use common::{
-    Server, ServerOptions, docker_config, free_port, free_ports, killport, killport_with,
-    lock_sockets, use_docker_config,
+    OTHER_ADDRESS, Server, ServerOptions, docker_config, free_port, free_ports, has_ipv6, killport,
+    killport_with, open, use_docker_config,
 };
 use serde_json::{Value, json};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
 use std::time::Instant;
 
 // ─── Finding and killing ─────────────────────────────────────────────────────
@@ -25,10 +26,7 @@ fn a_process_is_killed() {
     let expected = format!("Successfully killed {service} listening on port {port}\n");
     killport(port).assert(0, &expected, "");
     // killport waits until the process is gone, so the port can be used again right away.
-    let _socket = {
-        let _lock = lock_sockets();
-        TcpListener::bind(("127.0.0.1", port)).unwrap()
-    };
+    let _socket = open(|| TcpListener::bind(("127.0.0.1", port)).unwrap());
     assert!(!server.is_running());
 }
 
@@ -42,6 +40,10 @@ fn all_kinds_of_sockets_are_found() {
         ("udp", &["udp [::1]"]),
         ("tcp,udp", &["udp 127.0.0.1", "tcp 127.0.0.1", "udp [::1]"]),
     ] {
+        if !has_ipv6() && sockets.iter().any(|socket| socket.contains("[::1]")) {
+            eprintln!("skipping {sockets:?}: there is no IPv6");
+            continue;
+        }
         let port = free_port();
         let sockets: Vec<_> = sockets.iter().map(|s| format!("{s}:{port}")).collect();
         let server = Server::with_options(ServerOptions {
@@ -80,7 +82,7 @@ fn several_ports_can_be_given() {
     let [first, second, unused] = ports;
     let several = Server::start([first, second]);
     let another = Server::with_options(ServerOptions {
-        sockets: &[format!("tcp [::1]:{first}")],
+        sockets: &[format!("tcp {OTHER_ADDRESS}:{first}")],
         ..Default::default()
     });
 
@@ -124,6 +126,11 @@ fn a_range_of_ports_can_be_given() {
 
 #[test]
 fn ports_have_names() {
+    // Some distributions build their packages without it.
+    if cfg!(unix) && !Path::new("/etc/services").exists() {
+        eprintln!("skipping: there is no list of services");
+        return;
+    }
     // The tests don't own this port, so this has to be a dry run.
     let output = killport("--dry-run --no-fail http");
     let text = format!("{}{}", output.stdout, output.stderr).to_lowercase();
@@ -170,15 +177,12 @@ fn names_can_be_long_and_foreign() {
 #[test]
 fn clients_are_left_alone() {
     // These sockets belong to the test itself, so killport must not kill anything here.
-    let lock = lock_sockets();
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-    let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let udp_client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    udp_client
-        .connect(udp_server.local_addr().unwrap())
-        .unwrap();
-    drop(lock);
+    let server = open(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    let client = open(|| TcpStream::connect(server.local_addr().unwrap()).unwrap());
+    let udp_server = open(|| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let udp_client = open(|| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let udp_address = udp_server.local_addr().unwrap();
+    udp_client.connect(udp_address).unwrap();
 
     // The system has picked these ports for the connections.
     let mut client_ports = vec![client.local_addr().unwrap().port()];
@@ -371,7 +375,6 @@ fn virtual_machines_are_protected() {
 #[cfg(windows)]
 #[test]
 fn windows_itself_is_protected() {
-    use common::output_of;
     use std::process::{Command, Stdio};
 
     // This uses the web server that is a part of Windows. IIS works the same way.
@@ -401,7 +404,6 @@ fn windows_itself_is_protected() {
          If it's a website, stop it in IIS or in the program that runs it\n"
     );
     output.assert(1, "", &expected);
-    let _ = output_of;
 }
 
 // ─── Finding Docker ──────────────────────────────────────────────────────────

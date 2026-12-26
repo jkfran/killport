@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Output, Server, ServerOptions, free_port, killport, lock_sockets, output_of};
+use common::{Output, Server, ServerOptions, free_port, killport, open, output_of};
 use serde_json::{Value, json};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -88,8 +88,7 @@ fn a_container_is_killed() {
         let expected = format!("Successfully killed {service} listening on port {port}\n");
         killport(format!("{port} {option}")).assert(0, &expected, "");
         // killport waits until the port can be used again.
-        let _lock = lock_sockets();
-        let socket = TcpListener::bind(("0.0.0.0", port));
+        let socket = open(|| TcpListener::bind(("0.0.0.0", port)));
         assert!(socket.is_ok(), "{option}: {socket:?}");
         assert!(!container.is_running());
     }

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Server, ServerOptions, free_port};
+use common::{OTHER_ADDRESS, Server, ServerOptions, free_port};
 use killport::{KillOptions, Killport, Method, Mode, Outcome, PortRange, Protocol, Service};
 
 #[test]
@@ -10,7 +10,7 @@ fn listeners_can_be_picked() {
     let port = free_port();
     let mut wanted = Server::start([port]);
     let mut other = Server::with_options(ServerOptions {
-        sockets: &[format!("tcp [::1]:{port}")],
+        sockets: &[format!("tcp {OTHER_ADDRESS}:{port}")],
         ..Default::default()
     });
 

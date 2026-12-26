@@ -248,7 +248,14 @@ mod tests {
     #[test]
     fn servers_are_found_but_not_clients() {
         for address in ["127.0.0.1:0", "[::1]:0", "0.0.0.0:0", "[::]:0"] {
-            let server = TcpListener::bind(address).unwrap();
+            let server = match TcpListener::bind(address) {
+                // IPv6 is often turned off in containers.
+                Err(e) if address.starts_with('[') => {
+                    eprintln!("skipping {address}: {e}");
+                    continue;
+                }
+                server => server.unwrap(),
+            };
             let server_address = server.local_addr().unwrap();
             assert_eq!(count_sockets(server_address, Protocol::Tcp), 1);
 

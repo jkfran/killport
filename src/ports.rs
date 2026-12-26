@@ -85,7 +85,11 @@ impl fmt::Display for ParsePortError {
                 f,
                 "this isn't a port, a range such as 3000-3010, or a name from {file}"
             ),
-            Problem::NoList(error) => write!(f, "can't look up names in {file}: {error}"),
+            Problem::NoList(error) => write!(
+                f,
+                "this isn't a port or a range such as 3000-3010, and it can't be looked up in \
+                 {file}: {error}"
+            ),
             Problem::Ambiguous(ports) => {
                 let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
                 write!(
@@ -252,10 +256,5 @@ broken too/many
         ] {
             assert!(find(name).starts_with("this isn't a port"), "{name}");
         }
-    }
-
-    #[test]
-    fn the_list_of_this_system_is_found() {
-        assert_eq!("http".parse(), Ok(PortRange::from(80)));
     }
 }

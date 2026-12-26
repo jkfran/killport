@@ -42,9 +42,9 @@ const NAMES: [&str; 33] = [
     "SIGINFO",
 ];
 
-/// The numbers that mean the same signal on every system.
+/// The numbers that mean the same signal on every system, according to POSIX.
 ///
-/// The others don't. A 10 is a `SIGUSR1` on Linux, but a `SIGBUS` on macOS, and a
+/// Others don't have to. A 10 is a `SIGUSR1` on Linux, but a `SIGBUS` on macOS, and a
 /// container runs Linux even if killport runs on a Mac.
 const NUMBERS: [(&str, Signal); 7] = [
     ("1", Signal::HUP),
@@ -116,7 +116,7 @@ pub struct ParseSignalError {
 impl fmt::Display for ParseSignalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if self.is_number {
-            "this number doesn't mean the same signal on every system, so use the name"
+            "this number can mean something else on another system, so use the name"
         } else {
             "unknown signal, use a name such as SIGTERM"
         })
@@ -181,7 +181,7 @@ mod tests {
             let error = text.parse::<Signal>().unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "this number doesn't mean the same signal on every system, so use the name",
+                "this number can mean something else on another system, so use the name",
                 "{text:?}"
             );
         }

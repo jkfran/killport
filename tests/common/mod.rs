@@ -55,19 +55,24 @@ pub fn output_of(command: &mut Command) -> Output {
     }
 }
 
-/// Makes sure that no program is started while a socket is being opened.
+/// Opens sockets while no other test starts a program.
 ///
 /// On macOS, that program could inherit the socket, because it takes two steps to open one
-/// that can't be inherited. The program would then use the port of another test.
-pub fn lock_sockets() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+/// that can't be inherited. The program would then use the port, too.
+pub fn open<T>(sockets: impl FnOnce() -> T) -> T {
+    let _lock = lock();
+    sockets()
 }
 
 fn spawn(command: &mut Command) -> Child {
-    let _lock = lock_sockets();
+    let _lock = lock();
     let child = command.spawn();
     child.unwrap_or_else(|e| panic!("Can't start {command:?}: {e}"))
+}
+
+fn lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Returns a port that nothing uses, with any protocol or address.
@@ -91,6 +96,19 @@ pub fn free_ports(count: u16) -> u16 {
     }
 }
 
+/// An address of this computer that isn't 127.0.0.1. Two programs can use the same port if they
+/// have different addresses.
+pub const OTHER_ADDRESS: &str = if cfg!(target_os = "macos") {
+    "[::1]"
+} else {
+    "127.0.0.2"
+};
+
+/// Whether this computer has IPv6. It's often turned off in containers.
+pub fn has_ipv6() -> bool {
+    open(|| UdpSocket::bind("[::1]:0").is_ok())
+}
+
 fn is_free(port: u16) -> bool {
     // Other errors just mean that IPv6 is turned off.
     let is_taken = |error: io::Error| {
@@ -99,10 +117,9 @@ fn is_free(port: u16) -> bool {
             ErrorKind::AddrInUse | ErrorKind::PermissionDenied
         )
     };
-    let _lock = lock_sockets();
     ["127.0.0.1", "0.0.0.0", "::1", "::"].iter().all(|address| {
-        let tcp = TcpListener::bind((*address, port)).map(drop);
-        let udp = UdpSocket::bind((*address, port)).map(drop);
+        let tcp = open(|| TcpListener::bind((*address, port)).map(drop));
+        let udp = open(|| UdpSocket::bind((*address, port)).map(drop));
         !tcp.is_err_and(is_taken) && !udp.is_err_and(is_taken)
     })
 }

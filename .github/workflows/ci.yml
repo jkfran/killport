@@ -61,6 +61,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }}, rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -89,6 +90,7 @@ jobs:
   test-static:
     name: Test (static Linux build)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
       RUSTFLAGS: -C linker=rust-lld
@@ -114,6 +116,7 @@ jobs:
   docker-tests:
     name: Docker Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -140,6 +143,7 @@ jobs:
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -196,6 +200,7 @@ jobs:
     name: Package (${{ matrix.name }})
     # Not ubuntu-latest: a newer cross-compiler could raise the glibc s390x needs.
     runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
