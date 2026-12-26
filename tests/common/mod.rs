@@ -86,14 +86,21 @@ pub fn free_port() -> u16 {
 /// Returns the first of several consecutive ports that nothing uses.
 pub fn free_ports(count: u16) -> u16 {
     static USED: AtomicU16 = AtomicU16::new(0);
-    // Several test programs can run at the same time.
     let start = std::process::id() as u16 % 1000 * 10;
-    loop {
+    for _ in 0..10_000 {
         let port = 20_000 + (start + USED.fetch_add(count, Ordering::Relaxed)) % 10_000;
-        if (port..port + count).all(is_free) {
+        if (port..port + count).all(|port| claim(port) && is_free(port)) {
             return port;
         }
     }
+    panic!("There are no free ports");
+}
+
+/// Makes sure that no other test program picks the same port. The sign for that is a socket on
+/// another port, which stays open until this program ends.
+fn claim(port: u16) -> bool {
+    let sign = open(|| UdpSocket::bind(("127.0.0.1", port + 10_000)));
+    sign.map(std::mem::forget).is_ok()
 }
 
 /// An address of this computer that isn't 127.0.0.1. Two programs can use the same port if they
