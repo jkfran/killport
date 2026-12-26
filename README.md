@@ -226,7 +226,8 @@ export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 
 killport also works in a container, such as a CI job or a dev container:
 
-- It frees the ports of this container. If it can use the Docker of the host, it ignores the containers of the host, unless you use `--mode container`. It tells you if one of them has the same port. In Toolbox and Distrobox, you need that mode for the containers of rootless Podman, although they use the network of the host.
+- It frees the ports of this container. If it can use the Docker of the host, it ignores the containers of the host, unless you use `--mode container`. It tells you if one of them has the same port.
+- It ignores the containers of rootless Podman and rootless Docker, too, because it can't tell whether they use the same ports. If they do, as in Toolbox, in Distrobox, or in a dev container with a Podman of its own, use `--mode container`.
 - The main process of the container can't be killed from inside. Stop the container instead.
 - Root can only see which ports the processes of other users have if the container was started with `--cap-add SYS_PTRACE`. The workers of servers such as nginx are an exception.
 

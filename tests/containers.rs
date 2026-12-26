@@ -320,6 +320,7 @@ fn a_check_of_the_health_can_be_running() {
         let container = Container::start(port, &options).wait_for(port);
         let started = Instant::now();
         while run("docker", &["exec", &container.name, "ls", "/tmp/checked"]).code != Some(0) {
+            // Podman needs systemd for that.
             assert!(started.elapsed().as_secs() < 20, "There is no check");
             sleep(Duration::from_millis(50));
         }
@@ -440,8 +441,8 @@ mod inside {
         // On the network of killport, nothing uses this port.
         let nothing = format!("No service found using port {port}\n");
         let ignored = format!(
-            "Ignoring containers of the host, because they don't seem to use the ports of this \
-             container: '{}'. The mode 'container' includes them\n",
+            "Ignoring containers that don't seem to use the ports of the one that killport runs in: \
+             '{}'. The mode 'container' includes them\n",
             container.name
         );
         run_in_container(&[], &format!("/killport {port}")).assert(2, &nothing, &ignored);
