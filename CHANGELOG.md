@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The messages have the name and process ID of a program. On Linux, they used to have the whole command line, which can contain passwords. You can still see it with `-vv`
 - `-vv` only shows what killport itself does. It used to include everything that Docker says about your containers
 - Wrong options lead to exit code 1 instead of 2, because 2 means that nothing uses a port
-- With `--mode container`, it's an error with exit code 1 if Docker is there but can't be used, for example because you don't have the permission. killport used to say that nothing was found
+- With `--mode container`, it's an error with exit code 1 if Docker is there but can't be used, for example because you don't have the permission, and there is no Podman either. killport used to say that nothing was found
 - Signals that aren't meant to end a program, such as `SIGHUP`, are reported as sent, not as a kill. On Windows, which can't send them, they are an error. killport used to end the program there, no matter what the signal was, or whether it even exists
 - killport uses the same Docker as the `docker` command, so it finds the containers of Docker contexts too, such as those of Colima. It used to need `DOCKER_HOST` for that. Docker on other computers is still ignored
 - Unless you use `--mode process`, killport doesn't kill what containers or virtual machines depend on, such as Docker Desktop, the port forwarders of Podman and WSL, the `ssh` that forwards all ports for Colima, or a virtual machine of VirtualBox. That includes a `docker-proxy` without a container, because Docker starts it a moment before the container. With Podman on a Mac, killport used to kill the program that connects all containers, and report a success
@@ -51,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Linux, killport finds programs whose main thread has ended while others continue
 - On macOS, killport finds programs whose name is long and contains letters such as `é` or `語`. It used to say that nothing was found if macOS had cut the name within such a letter
 - In Zsh, completion also works for options after a port
-- If root unpacks one of the downloads, the files belong to root. They used to belong to whoever has the user ID 1001
+- If root unpacks one of the downloads, the files belong to root. They used to belong to whoever has the user ID 1001, or 501 on a Mac
 
 ### Library
 - The interface is new, because the old one had no way to tell what really happened. It has two main functions: `find` returns what uses some ports, and `kill` returns what happened to it. Your code has to change for that, even though this is a minor version. If it can't yet, `killport = "~2.0"` stays with the old one

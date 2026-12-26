@@ -54,6 +54,9 @@ jobs:
           # Finds published releases only, not drafts.
           elif gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent; then
             echo "v$version is already published"
+          elif ! grep -q "^## \[$version\] - [0-9]" CHANGELOG.md; then
+            echo "::error::v$version isn't published, because CHANGELOG.md has no heading for it, such as: ## [$version] - $(date -u +%F)"
+            exit 1
           else
             publish=true
           fi
@@ -93,16 +96,11 @@ jobs:
 
       - name: Extract the changelog entry
         run: |
-          entry() {
-            awk -v heading="## [$1]" '
-              index($0, "## [") == 1 { if (found) exit; found = (index($0, heading) == 1); next }
-              found
-            ' CHANGELOG.md
-          }
-          notes="$RUNNER_TEMP/notes.md"
-          entry "$VERSION" > "$notes"
-          [ -s "$notes" ] || entry Unreleased > "$notes"
-          cat "$notes"
+          awk -v heading="## [$VERSION]" '
+            index($0, "## [") == 1 { if (found) exit; found = (index($0, heading) == 1); next }
+            found
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
 
       # GitHub doesn't let the token of a workflow tag a commit if main has other
       # workflows by now. The key can do it. This comes first, because a version

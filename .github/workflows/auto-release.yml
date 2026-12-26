@@ -154,8 +154,6 @@ jobs:
           # Changelog entry: Dependabot merges since the last release, plus
           # transitive updates from this run's `cargo update` (capped).
           {
-            echo "### Dependencies"
-            echo ""
             if [ -n "$LAST_TAG" ]; then
               git log "$LAST_TAG"..HEAD --pretty='%s' -- Cargo.toml Cargo.lock \
                 | grep -iE '^(build|chore)\(deps\)|^bump ' | sed 's/^/- /' || true
@@ -166,19 +164,31 @@ jobs:
             if [ "${TOTAL:-0}" -gt 40 ]; then
               echo "- ...and $((TOTAL - 40)) more transitive updates"
             fi
-          } > /tmp/section.md
+          } > /tmp/list.md
+          TITLE=Dependencies
 
-          awk -v ver="$NEW_VERSION" -v date="$(date -u +%Y-%m-%d)" '
-            /^## \[Unreleased\]/ {
-              print
-              print ""
-              print "## [" ver "] - " date
-              print ""
+          # If nobody has written down what has changed, the names of the commits have to do.
+          WRITTEN=$(awk '/^## \[/ { f = 0 } f; /^## \[Unreleased\]/ { f = 1 }' CHANGELOG.md)
+          if [ ! -s /tmp/list.md ] && [ -z "$WRITTEN" ]; then
+            git log "$LAST_TAG"..HEAD --pretty='- %s' -- Cargo.toml Cargo.lock build.rs src > /tmp/list.md
+            TITLE=Changed
+          fi
+          if [ -s /tmp/list.md ]; then
+            { printf '\n### %s\n\n' "$TITLE"; cat /tmp/list.md; } > /tmp/section.md
+          fi
+
+          # The new entry comes first, and gets what is under "Unreleased".
+          awk -v heading="## [$NEW_VERSION] - $(date -u +%F)" '
+            /^## \[/ && !done {
+              done = 1
+              print "## [Unreleased]\n\n" heading
               while ((getline line < "/tmp/section.md") > 0) print line
-              next
+              if (/^## \[Unreleased\]/) next
+              print ""
             }
             { print }
-          ' CHANGELOG.md > /tmp/CHANGELOG.new && mv /tmp/CHANGELOG.new CHANGELOG.md
+          ' CHANGELOG.md > /tmp/CHANGELOG.new
+          mv /tmp/CHANGELOG.new CHANGELOG.md
 
       - name: Hand over the changed files
         if: steps.decide.outputs.release == 'true'
