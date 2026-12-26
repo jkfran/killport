@@ -349,6 +349,9 @@ pub(crate) fn command_line(pid: u32) -> Option<String> {
     // SAFETY: Windows has written it there. The buffer is large enough, and aligned for the
     // pointer that it contains.
     let text = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read() };
+    if text.Buffer.is_null() {
+        return None;
+    }
     // SAFETY: the text is in the buffer. Its length is in bytes.
     let text = unsafe {
         std::slice::from_raw_parts(text.Buffer.cast_const(), usize::from(text.Length) / 2)

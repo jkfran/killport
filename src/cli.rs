@@ -9,22 +9,27 @@ use std::time::Duration;
 /// typing errors.
 pub const MAX_PORTS: usize = 1024;
 
-const AFTER_HELP: &str = "\
-Examples:
+/// Examples for the help and the man page.
+pub const EXAMPLES: &str = "  \
   killport 3000               Kill what listens on port 3000
   killport 3000-3010 :8080    Kill what listens on any of these ports
   killport postgresql         Kill what listens on the port of PostgreSQL
   killport --graceful 3000    Let it finish its work first, if that doesn't take too long
-  killport --list             List all ports that are in use
+  killport --list             List all ports that are in use";
 
-Exit codes:
+/// The meaning of the exit codes.
+pub const EXIT_CODES: &str = "  \
   0  It worked
   1  Something went wrong, or something still uses a port
   2  Nothing uses one of the ports, or none of a range";
 
 /// Kills the processes and containers that listen on a port
 #[derive(Debug, Parser)]
-#[command(name = "killport", version, after_help = AFTER_HELP)]
+#[command(
+    name = "killport",
+    version,
+    after_help = format!("Examples:\n{EXAMPLES}\n\nExit codes:\n{EXIT_CODES}")
+)]
 pub struct Args {
     /// A port, a range such as 3000-3010, or the name of a service, such as http
     #[arg(
@@ -42,7 +47,7 @@ pub struct Args {
     )]
     pub list: bool,
 
-    /// What to look for: both, only processes, or only containers
+    /// Look for processes, containers, or both (auto)
     #[arg(
         short,
         long,
@@ -120,8 +125,8 @@ mod tests {
 
     #[test]
     fn ports_are_enough() {
-        let args = parse("80 3000-3010 http").unwrap();
-        assert_eq!(args.ports, [80.into(), (3000..=3010).into(), 80.into()]);
+        let args = parse("80 3000-3010 :8080").unwrap();
+        assert_eq!(args.ports, [80.into(), (3000..=3010).into(), 8080.into()]);
         assert_eq!(args.mode, Mode::Auto);
         assert_eq!(args.signal, Signal::KILL);
         assert_eq!(args.timeout, None);

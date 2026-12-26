@@ -27,7 +27,9 @@ use killport::{mode::Mode, ports::PortRange, signal::Signal};
 fn generate() -> std::io::Result<()> {
     use clap::CommandFactory;
     use clap_complete::Shell;
+    use killport::cli::{EXAMPLES, EXIT_CODES};
     use std::fs;
+    use std::io::Write;
     use std::path::PathBuf;
 
     for file in ["cli", "mode", "ports", "signal"] {
@@ -43,7 +45,16 @@ fn generate() -> std::io::Result<()> {
         clap_complete::generate_to(shell, &mut command, "killport", &completions)?;
     }
 
+    // Man pages have a section of their own for each of the texts at the end of the help.
+    let command = command.after_help(None::<&str>);
+    let mut page = vec![];
+    clap_mangen::Man::new(command).render(&mut page)?;
+    for (title, text) in [("EXIT STATUS", EXIT_CODES), ("EXAMPLES", EXAMPLES)] {
+        // A simple "-" could be shown as another character, which doesn't work if it's copied.
+        let text = text.replace('-', r"\-");
+        writeln!(page, ".SH \"{title}\"\n.nf\n{text}\n.fi")?;
+    }
     let man = out_dir.join("man");
     fs::create_dir_all(&man)?;
-    clap_mangen::generate_to(command, &man)
+    fs::write(man.join("killport.1"), page)
 }
