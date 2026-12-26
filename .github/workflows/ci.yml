@@ -85,6 +85,12 @@ jobs:
         run: cargo test
       - name: Run the tests that need sudo, or an administrator
         run: cargo test --test permissions -- --ignored --show-output
+      # The other container tests need Linux. They have a job of their own.
+      - name: Run the test with Docker on Windows
+        if: matrix.os == 'windows-latest' && matrix.rust == 'stable'
+        run: |
+          Start-Service docker
+          cargo test --test containers windows -- --ignored --show-output
 
   # ──────────────────────────────────────────────
   # Job 4: Tests on a static build, which is what the Linux downloads are

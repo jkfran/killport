@@ -108,8 +108,8 @@ pub(crate) struct Search<'a, S> {
     /// Whether there is a container runtime that can't be used. It can take a few seconds to
     /// find that out, so it only gets one chance.
     pub is_runtime_broken: bool,
-    /// Whether the user already knows which containers are ignored.
-    has_reported: bool,
+    /// The names of the containers that use one of the ports, but not on this computer.
+    pub ignored: Vec<String>,
 }
 
 impl<'a, S: System> Search<'a, S> {
@@ -119,7 +119,7 @@ impl<'a, S: System> Search<'a, S> {
             ports,
             mode,
             is_runtime_broken: false,
-            has_reported: false,
+            ignored: vec![],
         }
     }
 
@@ -164,9 +164,11 @@ impl<'a, S: System> Search<'a, S> {
         if self.mode == Mode::Auto {
             // If killport runs in a container, for example in a CI job, these can belong to
             // anyone who uses the host.
-            let ignored = containers.extract_if(.., |published| published.is_elsewhere);
-            let ignored: Vec<_> = ignored.collect();
-            self.report(&ignored);
+            let elsewhere = containers.extract_if(.., |published| published.is_elsewhere);
+            self.ignored = elsewhere
+                .filter(|published| published.ports.iter().any(|p| self.is_wanted(p.port)))
+                .map(|published| published.container.name)
+                .collect();
         }
         if !containers.is_empty() && self.is_doubtful(&containers, sockets) {
             self.system.complete_ports(&mut containers)?;
@@ -187,31 +189,6 @@ impl<'a, S: System> Search<'a, S> {
             _ => !is_listed(socket),
         };
         self.mode == Mode::Container || sockets.iter().any(is_unclear)
-    }
-
-    /// Tells the user that containers are ignored, if they use one of the wanted ports.
-    fn report(&mut self, ignored: &[PublishedContainer]) {
-        let is_relevant = |published: &&PublishedContainer| {
-            let mut ports = published.ports.iter();
-            ports.any(|port| self.is_wanted(port.port))
-        };
-        let names: Vec<_> = ignored
-            .iter()
-            .filter(is_relevant)
-            .map(|published| format!("'{}'", published.container.name))
-            .collect();
-        let (containers, they, them) = match names.len() {
-            0 => return,
-            1 => ("container", "it uses", "it"),
-            _ => ("containers", "they use", "them"),
-        };
-        if !std::mem::replace(&mut self.has_reported, true) {
-            warn!(
-                "Ignoring {containers} {}, because {they} the ports of the host, not those of \
-                 this container. The mode 'container' includes {them}",
-                names.join(", ")
-            );
-        }
     }
 
     fn is_wanted(&self, port: u16) -> bool {
@@ -504,6 +481,17 @@ mod tests {
                 sidecar
             ]
         );
+
+        // The user gets to know about those that use one of the ports.
+        let ignored = |ports: PortRange, mode| {
+            let mut search = Search::new(&computer, vec![ports], mode);
+            search.look().unwrap();
+            search.ignored
+        };
+        assert_eq!(ignored(PortRange::ALL, Mode::Auto), ["shop", "blog"]);
+        assert_eq!(ignored(80.into(), Mode::Auto), ["shop"]);
+        assert_eq!(ignored(9090.into(), Mode::Auto), [""; 0]);
+        assert_eq!(ignored(PortRange::ALL, Mode::Container), [""; 0]);
     }
 
     #[test]

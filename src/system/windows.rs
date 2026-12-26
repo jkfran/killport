@@ -56,7 +56,6 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         return Ok(vec![]);
     }
 
-    let now = now();
     let mut names = list_processes()?;
     let mut processes = HashMap::new();
     let mut sockets = vec![];
@@ -69,7 +68,7 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         let socket = Socket {
             port: entry.port,
             protocol: entry.protocol,
-            owner: match process.filter(|process| entry.can_belong_to(process, now)) {
+            owner: match process.filter(|process| entry.can_belong_to(process, now())) {
                 Some(process) => Owner::Process(process),
                 // The process has ended, but the socket is still there. That's normal for a
                 // moment, or if a program that it started has got the socket, too.
@@ -103,10 +102,18 @@ impl Entry {
     /// Whether the process with this ID can be the one that opened the socket. It can't if it
     /// was started later.
     fn can_belong_to(&self, process: &Process, now: u64) -> bool {
-        // Windows doesn't tell all times, and they mean nothing if the clock was set back since
-        // then. That's normal after the start of a computer that also has Linux.
-        let is_known = self.opened != 0 && process.started <= now + SECOND;
-        process.role == Role::System || !is_known || process.started <= self.opened + SECOND
+        // Windows doesn't tell all times.
+        if process.role == Role::System || self.opened == 0 || process.started == 0 {
+            return true;
+        }
+        // Times in the future are from before the clock was set back. That's normal after the
+        // start of a computer that has Linux, too.
+        let is_old = |time| time > now + SECOND;
+        match (is_old(process.started), is_old(self.opened)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => process.started <= self.opened + SECOND,
+        }
     }
 }
 
@@ -675,8 +682,19 @@ mod tests {
         let opened = this.started - 5 * SECOND;
         let former = Entry { opened, ..*entry };
         assert!(!former.can_belong_to(&this, now));
-        // It can be the same one if the clock was set back since it was started.
+        // If the clock was set back in between, it's the same one. If that was later, the times
+        // still tell the difference.
         assert!(former.can_belong_to(&this, opened + SECOND));
+        assert!(!former.can_belong_to(&this, opened - 2 * SECOND));
+        // The clock was set back after this socket was opened, but before the process started.
+        let opened = now + 5 * SECOND;
+        let former = Entry { opened, ..*entry };
+        assert!(!former.can_belong_to(&this, now));
+        let unknown = Process {
+            started: 0,
+            ..this.clone()
+        };
+        assert!(former.can_belong_to(&unknown, now));
 
         // Windows doesn't tell all times, and this ID always belongs to the same process.
         assert!(

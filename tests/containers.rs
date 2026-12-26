@@ -23,12 +23,15 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const IMAGE: &str = "docker.io/library/nginx:alpine";
+/// This one has to match the version of Windows.
+#[cfg(windows)]
+const WINDOWS_IMAGE: &str = "mcr.microsoft.com/windows/nanoserver:ltsc2025";
 
 fn run(program: &str, arguments: &[&str]) -> Output {
     output_of(Command::new(program).args(arguments))
 }
 
-/// A container that runs nginx. It's removed at the end, even if the test fails.
+/// A container that is removed at the end, even if the test fails. Most of them run nginx.
 struct Container {
     name: String,
 }
@@ -40,11 +43,15 @@ impl Container {
     }
 
     fn with_command(port: u16, options: &[&str], command: &[&str]) -> Self {
+        Self::with_image(IMAGE, port, options, command)
+    }
+
+    fn with_image(image: &str, port: u16, options: &[&str], command: &[&str]) -> Self {
         let container = Self {
             name: format!("killport-test-{port}"),
         };
         let start = ["run", "--detach", "--name", &container.name];
-        let output = run("docker", &[&start, options, &[IMAGE], command].concat());
+        let output = run("docker", &[&start, options, &[image], command].concat());
         assert_eq!(output.code, Some(0), "{output:?}");
         container
     }
@@ -119,6 +126,29 @@ fn a_container_is_killed() {
         // killport waits until the port can be used again.
         let socket = open(|| TcpListener::bind(("0.0.0.0", port)));
         assert!(socket.is_ok(), "{option}: {socket:?}");
+        assert!(!container.is_running());
+    }
+}
+
+/// Windows has containers of its own, and killport reaches Docker in another way there.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs Docker with Windows containers"]
+fn windows_containers_are_killed() {
+    let system = run("docker", &["version", "--format", "{{.Server.Os}}"]).stdout;
+    if system.trim() == "linux" {
+        eprintln!("skipping: this Docker has Linux containers");
+        return;
+    }
+    let port = free_port();
+    let publish = format!("{port}:80");
+    for option in ["", "--mode container", "--signal SIGTERM", "--graceful"] {
+        let command = ["ping", "-t", "localhost"];
+        let container =
+            Container::with_image(WINDOWS_IMAGE, port, &["--publish", &publish], &command);
+        let service = container.service();
+        let expected = format!("Successfully killed {service} listening on port {port}\n");
+        killport(format!("{port} {option}")).assert(0, &expected, "");
         assert!(!container.is_running());
     }
 }
@@ -347,8 +377,9 @@ mod inside {
         // On the network of killport, nothing uses this port.
         let nothing = format!("No service found using port {port}\n");
         let ignored = format!(
-            "Ignoring {service}, because it uses the ports of the host, not those of this \
-             container. The mode 'container' includes it\n"
+            "Ignoring containers of the host, because they don't use the ports of this \
+             container: '{}'. The mode 'container' includes them\n",
+            container.name
         );
         run_in_container(&[], &format!("/killport {port}")).assert(2, &nothing, &ignored);
 
@@ -612,15 +643,19 @@ fn docker_can_fail_to_respond() {
 #[cfg(unix)]
 #[test]
 fn docker_can_give_strange_answers() {
-    for (i, answer) in [
-        "",
-        "SSH-2.0-OpenSSH_9.9\r\n",
-        "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n<html>No</html>",
-        "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n[{",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (answer, cause) in [
+        // The error depends on the moment when the connection ends.
+        ("", ""),
+        ("SSH-2.0-OpenSSH_9.9\r\n", "HTTP version"),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n<html>No</html>",
+            "line 1",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n[{",
+            "end of file",
+        ),
+    ] {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("docker.sock");
         let listener = open(|| UnixListener::bind(&socket).unwrap());
@@ -644,10 +679,12 @@ fn docker_can_give_strange_answers() {
             "Successfully killed {} listening on port {port}\n",
             server.service()
         );
-        assert_eq!((output.code, output.stdout), (Some(0), expected), "{i}");
+        assert_eq!((output.code, output.stdout), (Some(0), expected));
+        let warning = output.stderr;
         let start = "Containers were not checked: Docker didn't give a proper answer: ";
-        assert!(output.stderr.starts_with(start), "{i}: {}", output.stderr);
-        assert_eq!(output.stderr.lines().count(), 1, "{i}: {}", output.stderr);
+        assert!(warning.starts_with(start), "{warning}");
+        assert!(warning.contains(cause), "{warning}");
+        assert_eq!(warning.lines().count(), 1, "{warning}");
     }
 }
 

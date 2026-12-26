@@ -45,7 +45,7 @@ pub use signal::{ParseSignalError, Signal};
 pub use system::{Container, Process, Protocol};
 
 use find::{Found, Search};
-use log::{Level, info, log_enabled};
+use log::{Level, info, log_enabled, warn};
 use std::collections::BTreeSet;
 use std::io::{Error, ErrorKind, Result};
 use system::RealSystem;
@@ -120,6 +120,13 @@ impl Killport {
 
     fn look(&self, search: &mut Search<RealSystem>) -> Result<Found> {
         let found = search.look()?;
+        if !search.ignored.is_empty() {
+            warn!(
+                "Ignoring containers of the host, because they don't use the ports of this \
+                 container: '{}'. The mode 'container' includes them",
+                search.ignored.join("', '")
+            );
+        }
         if log_enabled!(Level::Info) {
             let pid = |listener: &Listener| match &listener.service {
                 Service::Process(process) => Some(process.pid),
