@@ -89,12 +89,16 @@ pub fn sudo() -> String {
     if cfg!(target_os = "linux") {
         // sudo wouldn't find it without the folder.
         let killport = std::fs::canonicalize(env!("CARGO_BIN_EXE_killport")).unwrap();
-        let quote = if killport.to_string_lossy().contains(' ') {
-            "'"
+        let path = killport.display().to_string();
+        // Characters that a shell could treat in a special way need quotes.
+        if path
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-+@".contains(c))
+        {
+            format!("sudo {path}")
         } else {
-            ""
-        };
-        format!("sudo {quote}{}{quote}", killport.display())
+            format!("sudo '{}'", path.replace('\'', r"'\''"))
+        }
     } else {
         "sudo".to_string()
     }

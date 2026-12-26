@@ -237,7 +237,7 @@ jobs:
             echo '```'
             echo ""
             echo "### Changelog entry"
-            cat /tmp/section.md
+            awk '/^## \[/ { n++; next } n == 2' CHANGELOG.md # below "Unreleased"
           } >> "$GITHUB_STEP_SUMMARY"
           git --no-pager diff
 
