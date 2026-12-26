@@ -106,14 +106,11 @@ impl Entry {
         if process.role == Role::System || self.opened == 0 || process.started == 0 {
             return true;
         }
-        // Times in the future are from before the clock was set back. That's normal after the
-        // start of a computer that has Linux, too.
+        // A time in the future is from before the clock was set back, which is normal after the
+        // start of a computer that has Linux, too. It says nothing about the order then, unless
+        // both times are from before.
         let is_old = |time| time > now + SECOND;
-        match (is_old(process.started), is_old(self.opened)) {
-            (true, false) => true,
-            (false, true) => false,
-            _ => process.started <= self.opened + SECOND,
-        }
+        is_old(process.started) != is_old(self.opened) || process.started <= self.opened + SECOND
     }
 }
 
@@ -679,24 +676,18 @@ mod tests {
         assert!(entry.can_belong_to(&this, now), "{entry:?} {this:?}");
 
         // Another process had this ID, and opened the socket a while ago.
-        let opened = this.started - 5 * SECOND;
-        let former = Entry { opened, ..*entry };
+        let former = Entry {
+            opened: this.started - 5 * SECOND,
+            ..*entry
+        };
         assert!(!former.can_belong_to(&this, now));
-        // If the clock was set back in between, it's the same one. If that was later, the times
-        // still tell the difference.
-        assert!(former.can_belong_to(&this, opened + SECOND));
-        assert!(!former.can_belong_to(&this, opened - 2 * SECOND));
-        // The clock was set back after this socket was opened, but before the process started.
-        let opened = now + 5 * SECOND;
-        let former = Entry { opened, ..*entry };
-        assert!(!former.can_belong_to(&this, now));
+
+        // Windows doesn't tell all times, and this ID always belongs to the same process.
         let unknown = Process {
             started: 0,
             ..this.clone()
         };
         assert!(former.can_belong_to(&unknown, now));
-
-        // Windows doesn't tell all times, and this ID always belongs to the same process.
         assert!(
             Entry {
                 opened: 0,
@@ -712,6 +703,41 @@ mod tests {
             }
             .can_belong_to(&system, now)
         );
+    }
+
+    #[test]
+    fn the_clock_can_be_set_back() {
+        let entry = |opened| Entry {
+            port: 3000,
+            protocol: Protocol::Tcp,
+            pid: 42,
+            opened: opened * SECOND,
+        };
+        let process = |started| Process {
+            pid: 42,
+            started: started * SECOND,
+            name: "node.exe".into(),
+            role: Role::Program,
+        };
+        // It's 1000 now. What's later is from before the clock was set back.
+        for (started, opened, expected) in [
+            (500, 600, true),
+            (600, 500, false),
+            // It was set back after both, so the times still tell the order.
+            (2000, 2100, true),
+            (2100, 2000, false),
+            // It was set back in between, or after both. A server that was started at 500 and
+            // opened its port at 2000 must not be confused with another process.
+            (2000, 500, true),
+            (500, 2000, true),
+            // The times aren't exact.
+            (501, 500, true),
+            (502, 500, false),
+            (1001, 900, false),
+        ] {
+            let result = entry(opened).can_belong_to(&process(started), 1000 * SECOND);
+            assert_eq!(result, expected, "started {started}, opened {opened}");
+        }
     }
 
     #[test]
