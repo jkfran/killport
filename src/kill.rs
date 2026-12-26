@@ -328,11 +328,12 @@ fn kill_listeners<S: System>(
     let is_running = targets.iter().any(Target::is_running);
     let is_listening = is_running.then(|| still_listening(system, listeners));
     let result_of = |listener: &Listener| {
-        if let Some(refusal) = listener.refusal {
-            return Err(KillError::Refused(refusal));
-        }
         let mut targets = targets.iter();
         let target = targets.find(|target| target.service.is_same(&listener.service));
+        // It's a target if any of its ports is a reason to kill it.
+        if let (None, Some(refusal)) = (target, listener.refusal) {
+            return Err(KillError::Refused(refusal));
+        }
         match target.map(|target| &target.state) {
             Some(State::Failed(error)) => Err(error.clone()),
             Some(State::Running) if !options.frees_ports() => Ok(Outcome::Signaled),
@@ -361,7 +362,9 @@ fn rehearse(
         Method::Graceful => Signal::TERM,
     };
     let result_of = |listener: &Listener| {
-        if let Some(refusal) = listener.refusal {
+        let mut others = listeners.iter().filter(|other| other.refusal.is_none());
+        let is_target = others.any(|other| other.service.is_same(&listener.service));
+        if let (false, Some(refusal)) = (is_target, listener.refusal) {
             return Err(KillError::Refused(refusal));
         }
         match &listener.service {
@@ -497,7 +500,7 @@ impl<'a, S: System> Pauses<'a, S> {
 mod tests {
     use super::*;
     use crate::system::fake::{Computer, tcp, udp};
-    use crate::{Mode, PortRange};
+    use crate::{Mode, PortRange, Protocol};
 
     fn with_signal(signal: Signal) -> KillOptions {
         KillOptions {
@@ -900,6 +903,78 @@ mod tests {
     }
 
     #[test]
+    fn one_port_can_be_enough() {
+        // The program had one of these ports before the container. It's clear who uses the
+        // other one.
+        let next_to_a_container = || {
+            Computer::new(|now| {
+                now.start(42, "node", [tcp(3000), tcp(8080)]);
+                now.publish("web", [tcp(8080)]);
+            })
+        };
+        // Another user has only passed on one of the ports.
+        let with_a_foreign_port = || {
+            Computer::new(|now| {
+                now.start(42, "node", [tcp(8080)]);
+                now.make_stranger(42);
+                now.listen(42, tcp(3000));
+            })
+        };
+        let dry_run = |method| KillOptions {
+            method,
+            dry_run: true,
+            ..Default::default()
+        };
+        let no_timeout = KillOptions {
+            timeout: Some(Duration::ZERO),
+            ..with_signal(Signal::TERM)
+        };
+        for (start, refusal) in [
+            (
+                next_to_a_container as fn() -> Computer,
+                Refusal::PossibleForwarder,
+            ),
+            (with_a_foreign_port, Refusal::ForeignPort),
+        ] {
+            for (options, expected, signals) in [
+                (KillOptions::default(), "Killed", vec!["42 SIGKILL"]),
+                (graceful(), "Killed", vec!["42 SIGTERM"]),
+                (no_timeout.clone(), "Killed", vec!["42 SIGTERM"]),
+                (with_signal(Signal::HUP), "Signaled", vec!["42 SIGHUP"]),
+                (dry_run(Method::Graceful), "Killed", vec![]),
+                (dry_run(Method::Signal(Signal::HUP)), "Signaled", vec![]),
+            ] {
+                let computer = start();
+                let mut results = kill_all(&computer, Mode::Auto, &options);
+                results.retain(|result| !result.contains("container"));
+                let node = |port| format!("{port} process 'node' (PID 42): {expected}");
+                assert_eq!(results, [node(3000), node(8080)]);
+                let mut sent = computer.signals();
+                sent.retain(|signal| !signal.starts_with("web"));
+                assert_eq!(sent, signals);
+            }
+
+            // On its own, the other port isn't.
+            let computer = start();
+            let mut search = Search::new(&computer, vec![PortRange::ALL], Mode::Auto);
+            let mut listeners = search.look().unwrap().listeners;
+            listeners.retain(|listener| listener.refusal.is_some());
+            let refused = [format!(
+                "8080 process 'node' (PID 42): Refused({refusal:?})"
+            )];
+            for dry_run in [true, false] {
+                let options = KillOptions {
+                    dry_run,
+                    ..Default::default()
+                };
+                let results = kill_earlier_ones(&computer, &listeners, &options);
+                assert_eq!(describe(&results), refused);
+            }
+            assert_eq!(computer.signals(), [""; 0]);
+        }
+    }
+
+    #[test]
     fn programs_of_other_users_are_unlikely_forwarders() {
         // The process of root forwards the port to the container. The other one uses another
         // address, and stays.
@@ -1228,6 +1303,142 @@ mod tests {
             assert_eq!(describe(&results), expected);
         }
         assert_eq!(computer.signals(), ["42 SIGKILL", "db SIGKILL"]);
+    }
+
+    /// Returns numbers below a limit. They look random, but are the same for the same `seed`.
+    fn dice(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut state = seed;
+        move |limit| {
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (state >> 33) % limit
+        }
+    }
+
+    /// Sets up a computer on which anything can use two ports.
+    fn random_computer(seed: u64) -> Computer {
+        let mut roll = dice(seed);
+        Computer::new(|now| {
+            for (pid, name) in [(1, "systemd"), (7, "limactl"), (42, "node"), (43, "python")] {
+                now.start(pid, name, []);
+            }
+            for _ in 0..roll(5) {
+                let port = random_port(&mut roll);
+                match roll(9) {
+                    0 => now.listen(1, port),
+                    1 => now.listen(7, port),
+                    2..=4 => now.listen(42, port),
+                    5 => now.listen(43, port),
+                    // The ones that it gets later are its own.
+                    6 => {
+                        now.listen(43, port);
+                        now.make_stranger(43);
+                    }
+                    7 => now.hide("root", port),
+                    _ => now.lose(port, []),
+                }
+            }
+            for name in ["web", "db"] {
+                match roll(3) {
+                    0 => now.publish(name, [random_port(&mut roll)]),
+                    1 => now.publish(name, [random_port(&mut roll), random_port(&mut roll)]),
+                    _ => {}
+                }
+            }
+            for stubborn in ["42", "web"].into_iter().filter(|_| roll(4) == 0) {
+                now.react(stubborn, move |now, signal| {
+                    if signal == Signal::KILL {
+                        now.end(stubborn);
+                    }
+                });
+            }
+        })
+    }
+
+    fn random_port(roll: &mut impl FnMut(u64) -> u64) -> (u16, Protocol) {
+        let port = 80 + roll(2) as u16;
+        if roll(3) == 0 { udp(port) } else { tcp(port) }
+    }
+
+    #[test]
+    fn results_are_true_in_random_situations() {
+        let with_timeout = |timeout| KillOptions {
+            timeout: Some(timeout),
+            ..with_signal(Signal::TERM)
+        };
+        let methods = [
+            KillOptions::default(),
+            graceful(),
+            with_signal(Signal::HUP),
+            with_timeout(Duration::ZERO),
+            with_timeout(Duration::from_secs(1)),
+        ];
+        for seed in 0..1000 {
+            for mode in [Mode::Auto, Mode::Process, Mode::Container] {
+                for options in &methods {
+                    check_results(seed, mode, options);
+                }
+            }
+        }
+    }
+
+    /// Kills everything on a random computer, and checks whether the results are true.
+    fn check_results(seed: u64, mode: Mode, options: &KillOptions) {
+        let run = |dry_run| {
+            let computer = random_computer(seed);
+            let mut search = Search::new(&computer, vec![PortRange::ALL], mode);
+            let found = search.look().unwrap();
+            let options = KillOptions {
+                dry_run,
+                ..options.clone()
+            };
+            let results = kill(&mut search, &found, &options);
+            let left = search.look().unwrap().listeners;
+            (results, computer.signals(), left)
+        };
+        let (expected, no_signals, _) = run(true);
+        let (results, signals, left) = run(false);
+        let situation =
+            format!("{seed}, {mode:?}, {options:?}: {expected:?} {results:?} {signals:?}");
+        assert!(no_signals.is_empty(), "{situation}");
+
+        let count_signals = |service: &Service| {
+            let id = match service {
+                Service::Process(process) => process.pid.to_string(),
+                Service::Container(container) => container.name.clone(),
+                Service::Hidden { .. } => return 0,
+            };
+            let is_for_it = |signal: &&String| signal.split(' ').next() == Some(&id);
+            signals.iter().filter(is_for_it).count()
+        };
+        // The dry run knows what gets a signal. One is enough, or two if the first one only
+        // asks for the end.
+        let limit = 1 + usize::from(options.method == Method::Graceful);
+        for KillResult { listener, result } in &expected {
+            let count = count_signals(&listener.service);
+            assert_eq!(count > 0, result.is_ok(), "{situation}");
+            assert!(count <= limit, "{situation}");
+        }
+        for KillResult { listener, result } in &results {
+            let is_left = left.iter().any(|other| other.is_same(listener));
+            let is_true = match result {
+                Ok(Outcome::Killed) => !is_left,
+                Ok(_) => true,
+                Err(KillError::Refused(_)) => is_left && count_signals(&listener.service) == 0,
+                Err(_) => is_left,
+            };
+            assert!(is_true, "{situation}");
+            let is_same = |other: &&KillResult| other.listener.is_same(listener);
+            assert_eq!(results.iter().filter(is_same).count(), 1, "{situation}");
+        }
+        // Without an error, the ports are free.
+        if options.frees_ports() && results.iter().all(|result| result.result.is_ok()) {
+            assert!(left.is_empty(), "{situation}");
+        }
+        // Nothing may end systemd, and only one mode may end a container runtime.
+        let is_wrong = |signal: &String| {
+            signal.starts_with("1 ") || (signal.starts_with("7 ") && mode != Mode::Process)
+        };
+        assert!(!signals.iter().any(is_wrong), "{situation}");
     }
 
     #[test]

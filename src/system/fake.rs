@@ -88,15 +88,18 @@ impl State {
         });
     }
 
-    /// Adds a socket of a process that nobody can find, not even with more permissions.
-    pub fn lose(&mut self, (port, protocol): Endpoint) {
+    /// Adds a socket of a process that nobody can find, not even with more permissions. It can
+    /// be one of `candidates`.
+    pub fn lose<const N: usize>(&mut self, (port, protocol): Endpoint, candidates: [u32; N]) {
+        let processes = self.processes.iter();
+        let candidates = processes.filter(|process| candidates.contains(&process.pid));
         self.sockets.push(Socket {
             port,
             protocol,
             owner: Owner::Hidden {
                 user: None,
                 needs_permission: false,
-                candidates: vec![],
+                candidates: candidates.cloned().collect(),
                 is_foreign: false,
             },
         });

@@ -18,7 +18,10 @@ pub struct Listener {
     pub protocols: Vec<Protocol>,
     /// The process or container.
     pub service: Service,
-    /// Why killport refuses to kill it. It's `None` if killport doesn't.
+    /// Why killport refuses to kill it because of this port. It's `None` if killport doesn't.
+    ///
+    /// The same process can use another port that is reason enough. If killport gets both, it
+    /// kills the process.
     pub refusal: Option<Refusal>,
 }
 
@@ -338,14 +341,21 @@ fn add(
     service: Service,
     refusal: Option<Refusal>,
 ) {
-    let known = listeners.iter_mut().find(|listener| {
-        listener.port == port && listener.service == service && listener.refusal == refusal
-    });
+    let is_same = |other: &Service| match service {
+        // Two of them can belong to the same user.
+        Service::Hidden { .. } => *other == service,
+        _ => other.is_same(&service),
+    };
+    let known = listeners
+        .iter_mut()
+        .find(|listener| listener.port == port && is_same(&listener.service));
     match known {
         Some(listener) => {
             listener.protocols.push(protocol);
             listener.protocols.sort_unstable();
             listener.protocols.dedup();
+            // One protocol is enough to kill it.
+            listener.refusal = listener.refusal.and(refusal);
         }
         None => listeners.push(Listener {
             port,
@@ -659,10 +669,20 @@ mod tests {
         }
 
         // It can be impossible to tell more about them.
-        let computer = Computer::new(|now| now.lose(tcp(80)));
+        let computer = Computer::new(|now| now.lose(tcp(80), []));
         let expected = "80/tcp: an unknown process (Unknown)";
         assert_eq!(find(&computer, Mode::Auto), [expected]);
         assert_eq!(find(&computer, Mode::Process), [expected]);
+
+        // These have to be different ones.
+        let computer = Computer::new(|now| {
+            now.start(52, "python", []);
+            now.start(60, "node", []);
+            now.lose(tcp(80), [52]);
+            now.lose(udp(80), [60]);
+        });
+        let expected = ["tcp", "udp"].map(|p| format!("80/{p}: an unknown process (Unknown)"));
+        assert_eq!(find(&computer, Mode::Auto), expected);
 
         // Anyone can pass on a socket.
         let computer = Computer::new(|now| {
@@ -685,6 +705,29 @@ mod tests {
         let expected = "22/tcp: process 'sshd.exe' (PID 42) (NoPermission)";
         assert_eq!(find(&computer, Mode::Auto), [expected]);
         assert_eq!(find(&computer, Mode::Process), [expected]);
+    }
+
+    #[test]
+    fn one_protocol_can_be_enough() {
+        let web = "443/tcp: container 'web'";
+        let caddy = "443/tcp+udp: process 'caddy' (PID 42)";
+        // The system can list them in any order.
+        for [first, second] in [[tcp(443), udp(443)], [udp(443), tcp(443)]] {
+            // The container only publishes one of them, so it's clear who uses the other one.
+            let computer = Computer::new(|now| {
+                now.publish("web", [tcp(443)]);
+                now.start(42, "caddy", [first, second]);
+            });
+            assert_eq!(find(&computer, Mode::Auto), [web, caddy]);
+
+            // Another user has only passed on one of them.
+            let computer = Computer::new(|now| {
+                now.start(42, "caddy", [first]);
+                now.make_stranger(42);
+                now.listen(42, second);
+            });
+            assert_eq!(find(&computer, Mode::Auto), [caddy]);
+        }
     }
 
     #[test]

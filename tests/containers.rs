@@ -20,7 +20,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -49,8 +50,10 @@ impl Container {
     }
 
     fn with_image(image: &str, port: u16, options: &[&str], command: &[&str]) -> Self {
+        // Docker can still be removing the previous one for this port.
+        static COUNT: AtomicUsize = AtomicUsize::new(1);
         let container = Self {
-            name: format!("killport-test-{port}"),
+            name: format!("killport-test-{port}-{}", COUNT.fetch_add(1, SeqCst)),
         };
         let start = ["run", "--detach", "--name", &container.name];
         let output = run("docker", &[&start, options, &[image], command].concat());
@@ -1015,24 +1018,31 @@ fn the_socket_can_be_out_of_reach() {
 #[test]
 fn a_program_can_have_the_port_of_a_container() {
     // Colima and OrbStack start a container even if its port is taken.
-    let port = free_port();
-    let server = Server::start([port]);
+    let [port, other] = [free_port(), free_port()];
+    let server = Server::start([port, other]);
     let ports = json!([{"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": port, "Type": "tcp"}]);
     let list = json!([describe("web", OWN_GATEWAY, &ports)]);
     let folder = tempfile::tempdir().unwrap();
     let host = fake_docker(&folder.path().join("docker.sock"), move |_| {
         Some(list.clone())
     });
-    let output = killport_with(format!("{port} --dry-run"), |command| {
-        command.env("DOCKER_HOST", host);
-    });
-    let expected = format!("Would kill container 'web' listening on port {port}\n");
+    let run = |arguments: String| {
+        killport_with(arguments, |command| {
+            command.env("DOCKER_HOST", &host);
+        })
+    };
+    let service = server.service();
+    let web = format!("Would kill container 'web' listening on port {port}\n");
     let error = format!(
-        "Port {port}: In use by {}, which could be what forwards the port to a container. If it \
-         isn't, use --mode process to kill it\n",
-        server.service()
+        "Port {port}: In use by {service}, which could be what forwards the port to a container. \
+         If it isn't, use --mode process to kill it\n"
     );
-    output.assert(1, &expected, &error);
+    run(format!("{port} --dry-run")).assert(1, &web, &error);
+
+    // It also uses another port, and that's clear.
+    let [first, second] = [port, other].map(|port| format!("{service} listening on port {port}\n"));
+    let expected = format!("{web}Would kill {first}Would kill {second}");
+    run(format!("{port} {other} --dry-run")).assert(0, &expected, "");
 }
 
 #[cfg(unix)]
