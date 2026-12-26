@@ -67,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read # download the packages from the CI run
-      contents: write # create the release and its tag
+      contents: write # create the release
     env:
       VERSION: ${{ needs.check.outputs.version }}
       CI_RUN: ${{ github.event.workflow_run.id }}

@@ -73,15 +73,19 @@ jobs:
           LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
 
           # If the version in Cargo.toml has no published release yet, don't
-          # bump on top of it. That's normal for the hour or so a release takes;
-          # after a day it's stuck, and skipping would hide that every month.
+          # bump on top of it. That's normal for the hour or so a release takes,
+          # or if the changelog says that it's unreleased. Otherwise it's stuck
+          # after a day, and skipping would hide that every month.
           if ! gh release view "v$CURRENT" --json tagName > /dev/null 2>&1; then
             BUMPED_AT=$(git log -1 --format=%ct -G"^version = \"$CURRENT\"" -- Cargo.toml)
-            if [ $(($(date +%s) - BUMPED_AT)) -gt 86400 ]; then
+            if grep -qi "^## \[$CURRENT\].*unreleased" CHANGELOG.md; then
+              echo "CHANGELOG.md says that $CURRENT is unreleased; skipping."
+            elif [ $(($(date +%s) - BUMPED_AT)) -gt 86400 ]; then
               echo "::error::v$CURRENT was never released. Check the CI and Release runs on main; nothing ships until it is."
               exit 1
+            else
+              echo "Version $CURRENT is still being released; skipping."
             fi
-            echo "Version $CURRENT is still being released; skipping."
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -204,7 +208,8 @@ jobs:
   push:
     name: Push the release
     needs: prepare
-    if: needs.prepare.outputs.release == 'true' && inputs.dry_run != true
+    # It can be started from any branch, but only main may be released.
+    if: needs.prepare.outputs.release == 'true' && inputs.dry_run != true && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
