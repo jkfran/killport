@@ -30,7 +30,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       released: ${{ steps.check.outputs.released }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Exactly the commit CI validated, not whatever main moved to.
           ref: ${{ github.event.workflow_run.head_sha }}
@@ -64,7 +64,7 @@ jobs:
       CI_RUN: ${{ github.event.workflow_run.id }}
       COMMIT: ${{ github.event.workflow_run.head_sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
@@ -109,5 +109,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" "$RUNNER_TEMP"/packages/*/*.tar.gz \
-            --target "$COMMIT" --title "Release v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          mkdir "$RUNNER_TEMP/files"
+          cd "$RUNNER_TEMP/files"
+          mv ../packages/*/killport-*.tar.gz .
+          sha256sum killport-*.tar.gz | tee SHA256SUMS
+          gh release create "v$VERSION" killport-*.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --target "$COMMIT" --title "Release v$VERSION" --notes-file ../notes.md

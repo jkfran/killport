@@ -6,9 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+
+# The actions are fixed to a commit, because a tag can be moved to something else. Dependabot
+# keeps them up to date.
 
 jobs:
   # ──────────────────────────────────────────────
@@ -18,9 +24,10 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -35,14 +42,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: clippy-${{ matrix.os }}
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
+      # Libraries can leave out parts of killport.
+      - run: cargo clippy --lib --no-default-features -- -D warnings
+      - run: cargo clippy --lib --no-default-features --features containers -- -D warnings
 
   # ──────────────────────────────────────────────
   # Job 3: Tests (all platforms, multiple Rust versions)
@@ -59,22 +70,18 @@ jobs:
           - os: ubuntu-latest
             rust: nightly
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ matrix.rust }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-${{ matrix.os }}-${{ matrix.rust }}
-      - name: Run unit tests
-        run: cargo test --lib
-      - name: Run integration tests
-        run: cargo test --tests
-      - name: Run tests with a port of another user
+      - name: Run the tests
+        run: cargo test
+      - name: Run the tests that need sudo
         if: runner.os != 'Windows'
-        run: cargo test --test permission_test -- --ignored --show-output
-      - name: Run doc tests
-        run: cargo test --doc
+        run: cargo test --test permissions -- --ignored --show-output
 
   # ──────────────────────────────────────────────
   # Job 4: Tests on a static build, which is what the Linux downloads are
@@ -86,19 +93,20 @@ jobs:
       CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
       RUSTFLAGS: -C linker=rust-lld
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-static
-      - name: Run all tests
+      - name: Run the tests
         run: cargo test
-      - name: Pull nginx image
-        run: docker pull nginx:alpine
-      - name: Run container integration tests
-        run: cargo test --test container_integration_test -- --ignored --show-output
+      - name: Run the tests that need Docker
+        run: |
+          docker pull nginx:alpine
+          cargo test --test containers -- --ignored --show-output
 
   # ──────────────────────────────────────────────
   # Job 5: Docker Integration Tests, and the same with Podman
@@ -107,61 +115,70 @@ jobs:
     name: Docker Integration Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: docker-tests
-      - name: Pull nginx image
-        run: docker pull nginx:alpine
-      - name: Run container integration tests
-        run: cargo test --test container_integration_test -- --ignored --show-output
-      - name: Run container integration tests with Podman
+      - name: Run the tests that need Docker
+        run: |
+          docker pull nginx:alpine
+          cargo test --test containers -- --ignored --show-output
+      - name: Run them with Podman
         run: |
           systemctl --user start podman.socket
           export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
           docker version
           docker pull nginx:alpine
-          cargo test --test container_integration_test -- --ignored --show-output
+          cargo test --test containers -- --ignored --show-output
 
   # ──────────────────────────────────────────────
-  # Job 6: Code Coverage
+  # Job 6: Code Coverage — the summary of the run shows the result
   # ──────────────────────────────────────────────
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: coverage
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Generate coverage
-        run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
-          files: lcov.info
-          fail_ci_if_error: false
+          tool: cargo-llvm-cov
+      - name: Run all tests
+        run: |
+          docker pull nginx:alpine
+          cargo llvm-cov --no-report
+          cargo llvm-cov --no-report --test containers --test permissions -- --ignored
+      - name: Show the result
+        run: |
+          cargo llvm-cov report | tee coverage.txt
+          {
+            echo '## Code coverage on Linux'
+            echo '```'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ──────────────────────────────────────────────
-  # Job 7: Security Audit
+  # Job 7: Security Audit — fails if a dependency has a known vulnerability
   # ──────────────────────────────────────────────
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
-    # Dependabot-triggered runs get a read-only token by default; audit-check
-    # needs checks: write to report its results.
-    permissions:
-      contents: read
-      checks: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: rustsec/audit-check@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - run: cargo audit
 
   # ──────────────────────────────────────────────
   # Job 8: Packages — build, package, and try out every download. The Release
@@ -234,11 +251,12 @@ jobs:
             rustflags: -C target-feature=+crt-static # no Visual C++ runtime needed
             runner: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: package-${{ matrix.target }}
       - name: Install ${{ matrix.apt }}
@@ -267,7 +285,7 @@ jobs:
           export HOME
           KILLPORT_BASE_URL="file://$PWD" sh install.sh
           "$HOME/.local/bin/killport" --version
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: killport-${{ matrix.name }}
           path: killport-${{ matrix.name }}.tar.gz
@@ -285,9 +303,11 @@ jobs:
     name: Crate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: crate
       - run: cargo package --locked
@@ -299,12 +319,14 @@ jobs:
     name: Documentation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: docs
-      - run: cargo doc --no-deps --all-features
+      - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -317,11 +339,11 @@ jobs:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.88"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
       - run: cargo check --all-targets --locked
