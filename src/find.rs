@@ -72,7 +72,7 @@ impl fmt::Display for Service {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Refusal {
-    /// The system only shows the process to its own user and to the administrator.
+    /// Only its own user and the administrator have access to the process.
     NoPermission,
     /// The system says that the port is in use, but not by which process.
     Unknown,
@@ -269,6 +269,7 @@ impl<'a, S: System> Search<'a, S> {
                 Role::ContainerRuntime => {
                     (self.mode != Mode::Process).then_some(Refusal::ContainerRuntime)
                 }
+                Role::OutOfReach => Some(Refusal::NoPermission),
             },
         }
     }
@@ -283,7 +284,7 @@ fn is_forwarder(socket: &Socket, sockets: &[Socket], containers: &[PublishedCont
     let doubt = |socket: &Socket| match &socket.owner {
         Owner::Process(process) => match process.role() {
             Role::ContainerRuntime => 0,
-            Role::Program | Role::System => 2,
+            Role::Program | Role::System | Role::OutOfReach => 2,
         },
         Owner::Hidden { .. } => 1,
     };
@@ -574,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_processes_are_mentioned() {
+    fn processes_of_other_users_are_mentioned() {
         let computer = Computer::new(|now| {
             now.hide("root", tcp(80));
             now.hide("root", udp(80));
@@ -583,6 +584,15 @@ mod tests {
         assert_eq!(find(&computer, Mode::Auto), [expected]);
         assert_eq!(find(&computer, Mode::Process), [expected]);
         assert_eq!(find(&computer, Mode::Container), [""; 0]);
+
+        // Windows shows them, but that doesn't mean that the user can end them.
+        let computer = Computer::new(|now| {
+            now.start(42, "sshd.exe", [tcp(22)]);
+            now.put_out_of_reach(42);
+        });
+        let expected = "22/tcp: process 'sshd.exe' (PID 42) (NoPermission)";
+        assert_eq!(find(&computer, Mode::Auto), [expected]);
+        assert_eq!(find(&computer, Mode::Process), [expected]);
     }
 
     #[test]

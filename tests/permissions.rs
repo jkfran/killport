@@ -125,8 +125,8 @@ fn systemd_of_a_user_is_protected() {
     assert_eq!((as_root.code, as_root.stdout.as_str()), (Some(1), ""));
 }
 
-/// Changes the permission to end the processes of all users. An administrator has it, but it's
-/// normally off. PowerShell turns it on for everything that it starts.
+/// Changes the permission to access the processes of all users. An administrator has it, but
+/// it's normally off. PowerShell turns it on for everything that it starts.
 #[cfg(windows)]
 fn change_debug_privilege(attributes: u32) {
     use std::ptr::{null, null_mut};
@@ -169,38 +169,56 @@ fn administrators_can_kill_services() {
         let output = output_of(Command::new("schtasks").args(arguments));
         assert_eq!(output.code, Some(0), "{output:?}");
     };
-    // Runs killport on a server of the user that most services have.
-    let killport_on_service = || {
+    // Runs killport on a server of another user, after a rehearsal.
+    let killport_on_service = |user: &str| {
         let port = free_port();
         let task = format!("killport-test-{port}");
         let server = format!(
             "powershell -NoProfile -Command $s = [Net.Sockets.TcpListener]::new([Net.IPAddress]\
              ::Loopback, {port}); $s.Start(); Start-Sleep 100"
         );
-        let create = ["/Create", "/TN", &task, "/TR", &server, "/RU", "SYSTEM"];
+        let create = ["/Create", "/TN", &task, "/TR", &server, "/RU", user];
         schtasks(&[&create[..], &["/SC", "ONCE", "/ST", "00:00"]].concat());
         schtasks(&["/Run", "/TN", &task]);
         let started = std::time::Instant::now();
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(started.elapsed().as_secs() < 90, "The server didn't start");
         }
-        let output = killport(port);
+        let outputs = [killport(format!("--dry-run {port}")), killport(port)];
         // This one can fail, because the server should be gone.
         output_of(Command::new("schtasks").args(["/End", "/TN", &task]));
         schtasks(&["/Delete", "/F", "/TN", &task]);
-        output
+        outputs
     };
 
     change_debug_privilege(0);
-    let output = killport_on_service();
-    let start = "Successfully killed process 'powershell.exe' (PID ";
-    assert!(output.stdout.starts_with(start), "{output:?}");
-    assert_eq!((output.code, output.stderr.as_str()), (Some(0), ""));
+    for user in ["SYSTEM", r"NT AUTHORITY\NETWORKSERVICE"] {
+        let results = ["Would kill", "Successfully killed"];
+        for (output, result) in killport_on_service(user).into_iter().zip(results) {
+            let start = format!("{result} process 'powershell.exe' (PID ");
+            assert!(output.stdout.starts_with(&start), "{output:?}");
+            assert_eq!((output.code, output.stderr.as_str()), (Some(0), ""));
+        }
+    }
 
-    // Other users don't have it.
-    change_debug_privilege(SE_PRIVILEGE_REMOVED);
-    let output = killport_on_service();
-    let end = "Access is denied. (os error 5). Try again as Administrator\n";
+    // Windows crashes without this service, which every computer has.
+    let output = killport("--dry-run 135");
+    let start = "Port 135: In use by process 'svchost.exe' (PID ";
+    assert!(output.stderr.starts_with(start), "{output:?}");
+    let end = "), which is a part of Windows\n";
     assert!(output.stderr.ends_with(end), "{output:?}");
     assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
+
+    // Other users don't have that permission.
+    change_debug_privilege(SE_PRIVILEGE_REMOVED);
+    for output in killport_on_service("SYSTEM") {
+        assert!(
+            output
+                .stderr
+                .contains(": In use by process 'powershell.exe' (PID ")
+        );
+        let end = "). Try again as Administrator\n";
+        assert!(output.stderr.ends_with(end), "{output:?}");
+        assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
+    }
 }

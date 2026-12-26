@@ -66,7 +66,7 @@ impl Process {
     }
 }
 
-/// What a process does for others, which can be a reason to leave it alone.
+/// What is special about a process, which can be a reason to leave it alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum Role {
     /// Nothing special.
@@ -79,6 +79,10 @@ pub(crate) enum Role {
     /// Containers or virtual machines depend on it, because it runs them or forwards their
     /// ports.
     ContainerRuntime,
+    /// The user isn't allowed to end it. Only Windows tells that in advance. Other systems
+    /// don't show who has the socket then.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    OutOfReach,
 }
 
 /// A container.

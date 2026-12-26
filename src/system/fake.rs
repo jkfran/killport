@@ -1,7 +1,7 @@
 //! A simulated computer for tests. Its clock only moves when killport waits.
 
 use super::{
-    Container, Owner, Process, Protocol, PublishedContainer, PublishedPort, Socket, System,
+    Container, Owner, Process, Protocol, PublishedContainer, PublishedPort, Role, Socket, System,
     role_of_program,
 };
 use crate::Signal;
@@ -84,6 +84,17 @@ impl State {
                 needs_permission: true,
             },
         });
+    }
+
+    /// Makes a process one that the user isn't allowed to end.
+    pub fn put_out_of_reach(&mut self, pid: u32) {
+        for socket in &mut self.sockets {
+            if let Owner::Process(process) = &mut socket.owner
+                && process.pid == pid
+            {
+                process.role = Role::OutOfReach;
+            }
+        }
     }
 
     /// Starts a container that publishes some ports.
