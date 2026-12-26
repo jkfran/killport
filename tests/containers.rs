@@ -698,9 +698,15 @@ fn podman_is_found_without_a_setting() {
     let port = free_port();
     let ports = json!([{"PrivatePort": 80, "PublicPort": port, "Type": "tcp"}]);
     let list = json!([describe("web", OWN_GATEWAY, &ports)]);
+    // On a Mac, it's the socket of a virtual machine.
+    let (variable, name) = if cfg!(target_os = "macos") {
+        ("TMPDIR", "podman-machine-default-api.sock")
+    } else {
+        ("XDG_RUNTIME_DIR", "podman.sock")
+    };
     let folder = tempfile::tempdir().unwrap();
     fs::create_dir(folder.path().join("podman")).unwrap();
-    let socket = folder.path().join("podman").join("podman.sock");
+    let socket = folder.path().join("podman").join(name);
     fake_docker(&socket, move |path| match path {
         "/containers/json" => Some(list.clone()),
         "/version" => Some(json!({"Components": [{"Name": "Podman Engine"}]})),
@@ -709,7 +715,7 @@ fn podman_is_found_without_a_setting() {
     });
     let output = killport_with(format!("--dry-run {port}"), |command| {
         use_docker_config(command, folder.path());
-        command.env("XDG_RUNTIME_DIR", folder.path());
+        command.env(variable, folder.path());
     });
     let expected = format!("Would kill container 'web' listening on port {port}\n");
     output.assert(0, &expected, "");

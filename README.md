@@ -206,13 +206,13 @@ It refuses to kill some things, and tells you what to do instead:
 
 killport uses the same Docker as the `docker` command: the socket that `DOCKER_HOST` or the current Docker context points to. That covers Docker Desktop, OrbStack and Colima. Docker on other computers is ignored, and so is every other `tcp://` or `ssh://` address.
 
-For Podman on Linux, start its Docker-compatible API:
+If Docker isn't running, killport uses Podman. On macOS, it finds Podman's default machine. On Linux, start the Docker-compatible API of Podman first:
 
 ```sh
 systemctl --user enable --now podman.socket
 ```
 
-If Docker is running as well, killport uses that one, unless you point `DOCKER_HOST` to Podman:
+If both are running, killport uses Docker, unless you point `DOCKER_HOST` to Podman. This is its address on Linux:
 
 ```sh
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"

@@ -175,10 +175,27 @@ async fn connect() -> std::result::Result<Docker, DockerError> {
             return Ok(docker);
         }
     }
-    #[cfg(unix)]
-    return Docker::connect_with_podman_defaults();
-    #[cfg(windows)]
-    return Docker::connect_with_socket_defaults();
+    connect_to_podman()
+}
+
+#[cfg(target_os = "linux")]
+fn connect_to_podman() -> std::result::Result<Docker, DockerError> {
+    Docker::connect_with_podman_defaults()
+}
+
+/// Podman runs in a virtual machine there. This is the socket of the one that it creates if
+/// the user doesn't choose another name.
+#[cfg(target_os = "macos")]
+fn connect_to_podman() -> std::result::Result<Docker, DockerError> {
+    let socket = std::env::temp_dir().join("podman/podman-machine-default-api.sock");
+    let host = format!("unix://{}", socket.display());
+    Docker::connect_with_host(&host)
+}
+
+/// Podman uses the pipe of Docker there.
+#[cfg(windows)]
+fn connect_to_podman() -> std::result::Result<Docker, DockerError> {
+    Docker::connect_with_socket_defaults()
 }
 
 /// Picks what killport needs from the description of a container.
