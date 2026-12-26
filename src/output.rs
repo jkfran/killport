@@ -153,7 +153,7 @@ fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
         }
         KillError::Refused(Refusal::ContainerRuntime) => format!(
             "In use by {service}, which containers or virtual machines depend on. \
-             Use --mode process to kill it anyway"
+             Stop those instead, or use --mode process to kill it anyway"
         ),
         KillError::Refused(Refusal::SharedNetwork) => format!(
             "In use by {service}, or by another container that shares its network. \
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(
             explain(KillError::Refused(Refusal::ContainerRuntime)),
             "In use by process 'node' (PID 42), which containers or virtual machines depend \
-             on. Use --mode process to kill it anyway"
+             on. Stop those instead, or use --mode process to kill it anyway"
         );
         let failed = explain(KillError::Failed {
             kind: ErrorKind::Other,

@@ -363,7 +363,7 @@ fn virtual_machines_are_protected() {
     let service = server.service();
     let expected = format!(
         "Port {port}: In use by {service}, which containers or virtual machines depend on. \
-         Use --mode process to kill it anyway\n"
+         Stop those instead, or use --mode process to kill it anyway\n"
     );
     killport(port).assert(1, "", &expected);
     assert!(server.is_running());
