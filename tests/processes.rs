@@ -3,13 +3,11 @@
 mod common;
 
 use common::{
-    OTHER_ADDRESS, Server, ServerOptions, docker_config, free_port, free_ports, has_ipv6, killport,
-    killport_with, open, use_docker_config,
+    OTHER_ADDRESS, Server, ServerOptions, free_port, free_ports, has_ipv6, killport, open,
 };
 use serde_json::{Value, json};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
-use std::time::Instant;
 
 // ─── Finding and killing ─────────────────────────────────────────────────────
 
@@ -172,6 +170,40 @@ fn names_can_be_long_and_foreign() {
         assert!(output.stdout.contains(&file_name), "{output:?}");
     }
     assert_eq!(output.code, Some(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn programs_can_be_updated() {
+    // The new version replaces the file of the one that is still running.
+    let port = free_port();
+    let server = Server::with_options(ServerOptions {
+        sockets: &[format!("tcp 127.0.0.1:{port}")],
+        name: Some("app"),
+        ..Default::default()
+    });
+    server.delete_program();
+    let expected = format!(
+        "Successfully killed process 'app' (PID {}) listening on port {port}\n",
+        server.pid()
+    );
+    killport(port).assert(0, &expected, "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_main_thread_can_be_gone() {
+    let port = free_port();
+    let mut server = Server::with_behavior("ends its main thread", [port]);
+    // The system has only kept the start of its name.
+    let name: String = server.name().chars().take(15).collect();
+    let expected = format!(
+        "Successfully killed process '{name}' (PID {}) listening on port {port}\n",
+        server.pid()
+    );
+    assert!(server.is_running());
+    killport(port).assert(0, &expected, "");
+    assert!(!server.is_running());
 }
 
 #[test]
@@ -339,7 +371,9 @@ fn a_hidden_process_is_an_error() {
     }
     let port = free_port();
     let mut server = Server::with_behavior("hides its sockets", [port]);
-    let user = nix::unistd::User::from_uid(me).unwrap().unwrap().name;
+    // Containers can have users without a name.
+    let user = nix::unistd::User::from_uid(me).unwrap();
+    let user = user.map_or(me.to_string(), |user| user.name);
     let expected =
         format!("Port {port}: In use by a process of user '{user}'. Try again with sudo\n");
     for option in ["--mode=auto", "--mode=process", "--dry-run", "--no-fail"] {
@@ -382,6 +416,7 @@ fn virtual_machines_are_protected() {
 #[test]
 fn windows_itself_is_protected() {
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     // This uses the web server that is a part of Windows. IIS works the same way.
     let port = free_port();
@@ -410,82 +445,6 @@ fn windows_itself_is_protected() {
          If it's a website, stop it in IIS or in the program that runs it\n"
     );
     output.assert(1, "", &expected);
-}
-
-// ─── Finding Docker ──────────────────────────────────────────────────────────
-// containers.rs has the rest. It needs Docker.
-
-#[test]
-fn containers_can_be_the_only_target() {
-    let port = free_port();
-    let mut server = Server::start([port]);
-    let expected = format!("No container found using port {port}\n");
-    killport(format!("{port} --mode container")).assert(2, &expected, "");
-    assert!(server.is_running());
-}
-
-#[test]
-fn docker_on_another_computer_is_ignored() {
-    let port = free_port();
-    let folder = tempfile::tempdir().unwrap();
-    let remote = TcpListener::bind("127.0.0.1:0").unwrap();
-    remote.set_nonblocking(true).unwrap();
-    let host = format!("tcp://{}", remote.local_addr().unwrap());
-    let config = docker_config(folder.path(), "remote", Some(&host));
-
-    // The result depends on whether this computer has Docker, too.
-    let arguments = format!("{port} --mode container");
-    killport_with(&arguments, |command| {
-        command.env("DOCKER_HOST", &host);
-    });
-    killport_with(&arguments, |command| use_docker_config(command, config));
-    let connection = remote.accept();
-    assert!(connection.is_err(), "{connection:?}");
-}
-
-#[cfg(unix)]
-#[test]
-fn docker_can_fail_to_respond() {
-    // The system accepts connections, but nothing ever answers.
-    let folder = tempfile::tempdir().unwrap();
-    let socket = folder.path().join("docker.sock");
-    let _docker = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let host = format!("unix://{}", socket.display());
-    let config = docker_config(folder.path(), "slow", Some(&host));
-
-    let port = free_ports(2);
-    let server = Server::start([port, port + 1]);
-    let started = Instant::now();
-
-    // It's unknown whether a container uses the ports.
-    let containers = std::thread::spawn({
-        let host = host.clone();
-        move || {
-            killport_with(format!("{port} {} --mode container", port + 1), |command| {
-                command.env("DOCKER_HOST", host);
-            })
-        }
-    });
-    // That's no reason to leave the processes alone.
-    let processes = killport_with(format!("{port}-{}", port + 1), |command| {
-        use_docker_config(command, config);
-    });
-
-    let problem = "Docker didn't respond within 5 seconds";
-    let service = server.service();
-    processes.assert(
-        0,
-        &format!(
-            "Successfully killed {service} listening on port {port}\n\
-             Successfully killed {service} listening on port {}\n",
-            port + 1
-        ),
-        &format!("Containers were not checked: {problem}\n"),
-    );
-    let containers = containers.join().unwrap();
-    containers.assert(1, "", &format!("{problem}\n"));
-    // Docker gets one chance, and not one for each port.
-    assert!(started.elapsed().as_secs() < 9, "{:?}", started.elapsed());
 }
 
 // ─── Output ──────────────────────────────────────────────────────────────────

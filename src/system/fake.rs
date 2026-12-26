@@ -42,6 +42,7 @@ pub(crate) struct State {
     events: Vec<(Duration, Event)>,
     signals: Vec<String>,
     questions_to_docker: usize,
+    is_podman: bool,
     docker_error: Option<ErrorKind>,
     socket_error: Option<ErrorKind>,
 }
@@ -142,6 +143,11 @@ impl State {
         self.events.push((time, Box::new(event)));
     }
 
+    /// Makes the list of containers only have the first one of several neighbouring ports.
+    pub fn use_podman(&mut self) {
+        self.is_podman = true;
+    }
+
     pub fn break_docker(&mut self, error: ErrorKind) {
         self.docker_error = Some(error);
     }
@@ -207,7 +213,26 @@ impl System for Computer {
 
     fn list_containers(&self) -> Result<Vec<PublishedContainer>> {
         self.ask_docker()?;
-        Ok(self.state.borrow().containers.clone())
+        let state = self.state.borrow();
+        let mut containers = state.containers.clone();
+        if state.is_podman {
+            for PublishedContainer { ports, .. } in &mut containers {
+                let numbers: Vec<u16> = ports.iter().map(|port| port.port).collect();
+                ports.retain(|port| !numbers.contains(&(port.port - 1)));
+            }
+        }
+        Ok(containers)
+    }
+
+    fn complete_ports(&self, containers: &mut [PublishedContainer]) {
+        if self.ask_docker().is_ok() {
+            let state = self.state.borrow();
+            for published in containers {
+                let mut known = state.containers.iter();
+                let known = known.find(|known| known.container == published.container);
+                published.ports = known.unwrap().ports.clone();
+            }
+        }
     }
 
     fn signal_process(&self, process: &Process, signal: Signal) -> Result<()> {

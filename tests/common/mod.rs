@@ -1,11 +1,9 @@
 //! What the tests have in common.
 #![allow(dead_code)] // No test uses everything.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::net::{TcpListener, UdpSocket};
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -39,6 +37,8 @@ pub fn killport(arguments: impl ToString) -> Output {
 pub fn killport_with(arguments: impl ToString, change: impl FnOnce(&mut Command)) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
     command.args(arguments.to_string().split_whitespace());
+    // Some settings turn on colors even if the output isn't shown in a terminal.
+    command.env("NO_COLOR", "1");
     change(&mut command);
     output_of(&mut command)
 }
@@ -90,7 +90,11 @@ pub fn free_ports(count: u16) -> u16 {
     for _ in 0..10_000 {
         let port = 20_000 + (start + USED.fetch_add(count, Ordering::Relaxed)) % 10_000;
         if (port..port + count).all(|port| claim(port) && is_free(port)) {
-            return port;
+            // Another program can use one of them with an address that wasn't tried.
+            let list = killport(format!("--list --mode process {port}-{}", port + count - 1));
+            if list.code == Some(2) {
+                return port;
+            }
         }
     }
     panic!("There are no free ports");
@@ -137,7 +141,7 @@ fn is_free(port: u16) -> bool {
 pub struct Server {
     child: Child,
     name: String,
-    _folder: Option<TempDir>,
+    folder: Option<TempDir>,
 }
 
 /// How to start a [`Server`].
@@ -174,7 +178,8 @@ impl Server {
         let mut program = std::env::current_exe().unwrap();
         let mut folder = None;
         if let Some(name) = options.name {
-            let new_folder = tempfile::tempdir().unwrap();
+            // Some systems don't run programs in the folder for temporary files.
+            let new_folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
             let copy = new_folder.path().join(name);
             fs::copy(program, &copy).unwrap();
             program = copy;
@@ -214,7 +219,7 @@ impl Server {
         Self {
             child,
             name,
-            _folder: folder,
+            folder,
         }
     }
 
@@ -233,6 +238,12 @@ impl Server {
 
     pub fn is_running(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Deletes the program. This needs one that has got a name.
+    pub fn delete_program(&self) {
+        let folder = self.folder.as_ref().unwrap();
+        fs::remove_file(folder.path().join(&self.name)).unwrap();
     }
 }
 
@@ -273,6 +284,13 @@ fn server() {
     let behavior = std::env::var("SERVER_BEHAVIOR").unwrap();
     prepare(&behavior);
     let mut open: Vec<_> = sockets.split(',').map(open_socket).collect();
+    #[cfg(target_os = "linux")]
+    if behavior == "ends its main thread" {
+        thread::spawn(end_main_thread);
+        loop {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
     println!("{READY}");
 
     while !GOT_SIGNAL.load(Ordering::SeqCst) {
@@ -311,23 +329,26 @@ fn prepare(behavior: &str) {
         GOT_SIGNAL.store(true, Ordering::SeqCst);
     }
     let handler = on_signal as extern "C" fn(c_int) as usize;
-    let (number, action) = match behavior {
-        "ignores SIGTERM" => (SIGTERM, SIG_IGN),
-        "reloads on SIGHUP" => (SIGHUP, handler),
-        "" | "hides its sockets" | "has an ssh.sock" => (SIGTERM, SIG_DFL),
-        _ => (SIGTERM, handler),
-    };
     // SAFETY: the handler only does what is allowed in one.
     unsafe {
-        signal(number, action);
-        // Programs that a shell runs in the background ignore this one.
-        signal(SIGINT, SIG_DFL);
+        // Programs that a shell runs in the background, or with nohup, ignore some of them.
+        for number in [SIGHUP, SIGINT, SIGTERM] {
+            signal(number, SIG_DFL);
+        }
+        match behavior {
+            "ignores SIGTERM" => signal(SIGTERM, SIG_IGN),
+            "reloads on SIGHUP" => signal(SIGHUP, handler),
+            _ if behavior.ends_with(" SIGTERM") => signal(SIGTERM, handler),
+            _ => SIG_DFL,
+        };
     }
 
     if behavior == "has an ssh.sock" {
-        // It has the same name as the one that controls an SSH connection of Lima.
-        let folder = std::env::current_exe().unwrap();
-        let path = folder.with_file_name("ssh.sock.1234567890123456");
+        // It has the same name as the one that controls an SSH connection of Lima. Its path
+        // can't be long.
+        let program = std::env::current_exe().unwrap();
+        std::env::set_current_dir(program.parent().unwrap()).unwrap();
+        let path = "./ssh.sock.1234567890123456";
         std::mem::forget(std::os::unix::net::UnixListener::bind(path).unwrap());
     }
     #[cfg(target_os = "linux")]
@@ -341,6 +362,29 @@ fn prepare(behavior: &str) {
 #[cfg(windows)]
 fn prepare(_behavior: &str) {}
 
+/// Ends the main thread, but not the others. Programs can do that with `pthread_exit`.
+#[cfg(target_os = "linux")]
+fn end_main_thread() {
+    use nix::libc::{SIGUSR1, SYS_exit, SYS_tgkill, c_int, getpid, signal, syscall};
+
+    extern "C" fn end_thread(_: c_int) {
+        // SAFETY: this only ends the thread that got the signal.
+        unsafe { syscall(SYS_exit, 0) };
+    }
+    // SAFETY: the main thread has the ID of the process.
+    unsafe {
+        signal(SIGUSR1, end_thread as extern "C" fn(c_int) as usize);
+        syscall(SYS_tgkill, getpid(), getpid(), SIGUSR1);
+    }
+    while !fs::read_to_string("/proc/self/stat")
+        .unwrap()
+        .contains(") Z ")
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    println!("{READY}");
+}
+
 /// Opens a socket such as "tcp 127.0.0.1:3000". It's closed when the result is dropped.
 fn open_socket(description: &str) -> Box<dyn std::any::Any> {
     match description.split_once(' ').unwrap() {
@@ -348,29 +392,4 @@ fn open_socket(description: &str) -> Box<dyn std::any::Any> {
         ("udp", address) => Box::new(UdpSocket::bind(address).unwrap()),
         _ => panic!("Unknown kind of socket: {description}"),
     }
-}
-
-/// Creates settings for Docker whose current context points to `host`, or doesn't exist.
-/// Returns the folder for the `DOCKER_CONFIG` variable.
-pub fn docker_config(folder: &Path, name: &str, host: Option<&str>) -> PathBuf {
-    // Docker finds a context by the SHA-256 of its name, but bollard looks at all of them.
-    let config = folder.join(name);
-    let context = config.join("contexts").join("meta").join(name);
-    fs::create_dir_all(&context).unwrap();
-    let settings = format!(r#"{{"currentContext": "{name}"}}"#);
-    fs::write(config.join("config.json"), settings).unwrap();
-    if let Some(host) = host {
-        let endpoints = format!(r#"{{"docker": {{"Host": "{host}"}}}}"#);
-        let description = format!(r#"{{"Name": "{name}", "Endpoints": {endpoints}}}"#);
-        fs::write(context.join("meta.json"), description).unwrap();
-    }
-    config
-}
-
-/// Makes killport use the Docker of a context, no matter what the tests use.
-pub fn use_docker_config(command: &mut Command, config: impl Into<OsString>) {
-    command
-        .env_remove("DOCKER_HOST")
-        .env_remove("DOCKER_CONTEXT");
-    command.env("DOCKER_CONFIG", config.into());
 }

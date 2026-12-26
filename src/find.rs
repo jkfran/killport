@@ -136,7 +136,25 @@ impl<'a, S: System> Search<'a, S> {
         if self.mode == Mode::Auto {
             containers.retain(|published| !self.is_ignored(published));
         }
+        if !containers.is_empty() && self.is_doubtful(&containers, &sockets) {
+            self.system.complete_ports(&mut containers);
+        }
         Ok(self.sort_out(sockets, &containers))
+    }
+
+    /// Whether the list of containers could be missing a port. It takes longer to ask for the
+    /// details of each container, and Docker doesn't answer if one of them hangs.
+    fn is_doubtful(&self, containers: &[PublishedContainer], sockets: &[Socket]) -> bool {
+        let is_listed = |port| {
+            let mut ports = containers.iter().flat_map(|published| &published.ports);
+            ports.any(|published| published.port == port)
+        };
+        // These can forward their port to a container, but not to one that is listed there.
+        let is_unclear = |socket: &Socket| match &socket.owner {
+            Owner::Process(process) if process.role() != Role::ContainerRuntime => false,
+            _ => !is_listed(socket.port),
+        };
+        self.mode == Mode::Container || sockets.iter().any(is_unclear)
     }
 
     /// Whether a container only uses ports of another computer. If killport runs in a
@@ -314,7 +332,7 @@ pub(crate) struct Found {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::fake::{Computer, tcp, udp};
+    use crate::system::fake::{Computer, State, tcp, udp};
 
     /// Describes what is found on all ports, with one line for each listener.
     fn find(computer: &Computer, mode: Mode) -> Vec<String> {
@@ -476,6 +494,38 @@ mod tests {
         ];
         assert_eq!(find(&computer, Mode::Auto), expected);
         assert_eq!(find(&computer, Mode::Container), expected);
+    }
+
+    #[test]
+    fn lists_can_be_incomplete() {
+        let publish = |start: fn(&mut State)| {
+            Computer::new(|now| {
+                now.use_podman();
+                now.publish("minio", [tcp(9000), tcp(9001), tcp(9002)]);
+                start(now);
+            })
+        };
+        let minio = |port: u16| format!("{port}/tcp: container 'minio'");
+        let all = [minio(9000), minio(9001), minio(9002)];
+
+        // It's visible or hidden what forwards the ports.
+        for start in [
+            |now: &mut State| now.start(7, "rootlessport", [tcp(9001), tcp(9002)]),
+            |now: &mut State| now.hide("me", tcp(9001)),
+        ] {
+            assert_eq!(find(&publish(start), Mode::Auto), all);
+        }
+        // Without sockets, only the user knows that it's a container.
+        assert_eq!(find(&publish(|_| {}), Mode::Container), all);
+
+        // There is nothing to ask for if a program uses the port.
+        let computer = publish(|now| {
+            now.start(7, "rootlessport", [tcp(9000)]);
+            now.start(42, "node", [tcp(3000)]);
+        });
+        let node = "3000/tcp: process 'node' (PID 42)".to_string();
+        assert_eq!(find(&computer, Mode::Auto), [node, minio(9000)]);
+        assert_eq!(computer.questions_to_docker(), 1);
     }
 
     #[test]

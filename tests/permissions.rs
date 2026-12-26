@@ -1,22 +1,26 @@
 //! Runs the `killport` command on ports of other users.
 //!
-//! These tests need sudo without a password. CI runs them with
+//! These tests need sudo without a password, or an administrator on Windows. CI runs them with
 //! `cargo test --test permissions -- --ignored`.
-#![cfg(unix)]
 
 mod common;
 
-use common::{Output, Server, ServerOptions, free_port, killport, output_of};
+#[cfg(unix)]
+use common::{Output, Server, ServerOptions};
+use common::{free_port, killport, output_of};
 use std::process::Command;
 
+#[cfg(unix)]
 fn sudo(arguments: &[&str]) -> Output {
     output_of(Command::new("sudo").arg("-n").args(arguments))
 }
 
+#[cfg(unix)]
 fn killport_as_root(arguments: &[&str]) -> Output {
     sudo(&[&[env!("CARGO_BIN_EXE_killport")], arguments].concat())
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs sudo without a password"]
 fn root_can_kill_everything() {
@@ -37,6 +41,28 @@ fn root_can_kill_everything() {
     assert!(output.stdout.starts_with(&start), "{output:?}");
     assert_eq!((output.code, output.stderr), (Some(0), String::new()));
     killport(port).assert(2, &format!("No service found using port {port}\n"), "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs sudo without a password"]
+fn process_ids_have_to_be_the_right_ones() {
+    // Without a /proc of its own, a sandbox shows IDs that mean other processes in there.
+    let port = free_port();
+    let mut server = Server::start([port]);
+    let command = [env!("CARGO_BIN_EXE_killport"), &port.to_string()];
+    let sandbox = ["unshare", "--pid", "--fork"];
+    let expected = "Can't find out which processes use the ports, because /proc has the process \
+                    IDs of another PID namespace\n";
+    sudo(&[&sandbox[..], &command].concat()).assert(1, "", expected);
+    assert!(server.is_running());
+
+    // With one, there is nothing to see.
+    let sandbox = ["unshare", "--pid", "--fork", "--mount-proc"];
+    let output = sudo(&[&sandbox[..], &command].concat());
+    let start = format!("Port {port}: In use by a process of user '");
+    assert!(output.stderr.starts_with(&start), "{output:?}");
+    assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
 }
 
 #[cfg(target_os = "linux")]
@@ -97,4 +123,34 @@ fn systemd_of_a_user_is_protected() {
     assert!(as_root.stderr.starts_with(&start), "{as_root:?}");
     assert!(as_root.stderr.ends_with(end), "{as_root:?}");
     assert_eq!((as_root.code, as_root.stdout.as_str()), (Some(1), ""));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs an administrator"]
+fn administrators_can_kill_services() {
+    // This runs a server as the user that most services have.
+    let port = free_port();
+    let task = format!("killport-test-{port}");
+    let server = format!(
+        "powershell -NoProfile -Command $s = [Net.Sockets.TcpListener]::new([Net.IPAddress]\
+         ::Loopback, {port}); $s.Start(); Start-Sleep 100"
+    );
+    let schtasks = |arguments: &[&str]| {
+        let output = output_of(Command::new("schtasks").args(arguments));
+        assert_eq!(output.code, Some(0), "{output:?}");
+    };
+    let start = ["/Create", "/TN", &task, "/TR", &server, "/RU", "SYSTEM"];
+    schtasks(&[&start[..], &["/SC", "ONCE", "/ST", "00:00"]].concat());
+    schtasks(&["/Run", "/TN", &task]);
+    let started = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(started.elapsed().as_secs() < 90, "The server didn't start");
+    }
+
+    let output = killport(port);
+    schtasks(&["/Delete", "/F", "/TN", &task]);
+    let start = "Successfully killed process 'powershell.exe' (PID ";
+    assert!(output.stdout.starts_with(start), "{output:?}");
+    assert_eq!((output.code, output.stderr.as_str()), (Some(0), ""));
 }

@@ -5,6 +5,7 @@ use super::{Process, Protocol, Role, Socket, role_of_program};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Error, Result};
+use std::path::PathBuf;
 
 pub(super) use super::unix::{is_supported, signal};
 
@@ -18,6 +19,7 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
     if sockets.is_empty() {
         return Ok(vec![]);
     }
+    check_process_ids()?;
 
     let mut search = Search::new(sockets.clone());
     for entry in fs::read_dir("/proc")?.flatten() {
@@ -97,14 +99,38 @@ fn parse_socket(line: &str, protocol: Protocol) -> Option<(u64, SystemSocket)> {
     is_listening.then_some((inode.parse().ok()?, socket))
 }
 
+/// Makes sure that a signal reaches the process that has an ID in `/proc`. Some sandboxes have
+/// process IDs of their own, but show the `/proc` of the system around them.
+fn check_process_ids() -> Result<()> {
+    let own_id = fs::read_link("/proc/self")?;
+    if own_id.to_str() != Some(&std::process::id().to_string()) {
+        return Err(Error::other(
+            "Can't find out which processes use the ports, because /proc has the process IDs of \
+             another PID namespace",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns the inodes of the sockets that a process has open.
 fn socket_ids(pid: u32) -> impl Iterator<Item = u64> {
-    let files = fs::read_dir(format!("/proc/{pid}/fd"))
-        .into_iter()
-        .flatten();
-    files.flatten().filter_map(|file| {
+    let list = |folder: String| -> Vec<PathBuf> {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect()
+    };
+    let mut files = list(format!("/proc/{pid}/fd"));
+    if files.is_empty() {
+        // That's normal for processes of other users. But it's also possible that the main
+        // thread has exited, while others are still running.
+        let threads = list(format!("/proc/{pid}/task")).into_iter();
+        let mut files_of_threads = threads.map(|thread| list(format!("{}/fd", thread.display())));
+        files = files_of_threads
+            .find(|files| !files.is_empty())
+            .unwrap_or_default();
+    }
+    files.into_iter().filter_map(|file| {
         // The links of sockets look like "socket:[12345]".
-        let link = fs::read_link(file.path()).ok()?;
+        let link = fs::read_link(file).ok()?;
         let id = link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
         id.parse().ok()
     })

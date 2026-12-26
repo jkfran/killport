@@ -4,9 +4,7 @@ use super::{Container, Protocol, PublishedContainer, PublishedPort};
 use crate::Signal;
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
-use bollard::models::{
-    ContainerInspectResponse, ContainerSummary, PortSummary, PortSummaryTypeEnum,
-};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, PortMap, PortSummary};
 use bollard::query_parameters::{
     InspectContainerOptions, KillContainerOptions, ListContainersOptions,
 };
@@ -46,6 +44,32 @@ pub(super) fn list() -> Result<Vec<PublishedContainer>> {
     }
 }
 
+/// Adds the ports that the list of containers can be missing. Before version 5.5, Podman only
+/// lists the first one of several neighbouring ports.
+pub(super) fn complete_ports(containers: &mut [PublishedContainer]) {
+    let details = ask(RESPONSE_TIMEOUT, async |docker| {
+        let mut details = vec![];
+        for published in &*containers {
+            details.push(match inspect(&docker, &published.container).await {
+                Err(e) if is_gone(&e) => None,
+                details => Some(details?),
+            });
+        }
+        Ok(details)
+    });
+    match details {
+        Ok(details) => {
+            for (published, details) in containers.iter_mut().zip(details) {
+                let settings = details.and_then(|details| details.network_settings);
+                let mut ports = all_ports(settings.and_then(|s| s.ports).unwrap_or_default());
+                ports.retain(|port| !published.ports.contains(port));
+                published.ports.append(&mut ports);
+            }
+        }
+        Err(e) => debug!("Some ports of containers can be missing: {e}"),
+    }
+}
+
 /// Sends `signal` to a container, or else the one that the container is set up to stop with.
 /// It's fine if the container is already gone.
 pub(super) fn signal(container: &Container, signal: Option<Signal>) -> Result<()> {
@@ -76,9 +100,7 @@ pub(super) fn is_running(container: &Container) -> Result<bool> {
     ask(RESPONSE_TIMEOUT, async |docker| {
         match inspect(&docker, container).await {
             // Containers can be set up to be removed when they stop.
-            Err(DockerError::DockerResponseServerError {
-                status_code: 404, ..
-            }) => Ok(false),
+            Err(e) if is_gone(&e) => Ok(false),
             details => Ok(details?.state.and_then(|state| state.running) == Some(true)),
         }
     })
@@ -90,6 +112,17 @@ async fn inspect(
 ) -> std::result::Result<ContainerInspectResponse, DockerError> {
     let options = None::<InspectContainerOptions>;
     docker.inspect_container(&container.id, options).await
+}
+
+/// Whether the error means that there is no such container.
+fn is_gone(error: &DockerError) -> bool {
+    matches!(
+        error,
+        DockerError::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
 }
 
 /// Sends a request to Docker, but doesn't wait for the answer forever.
@@ -174,15 +207,37 @@ fn is_own_address(address: &str) -> bool {
 }
 
 fn published_port(port: PortSummary) -> Option<PublishedPort> {
+    let name = port.typ.map(|name| name.to_string());
     Some(PublishedPort {
         address: port.ip.unwrap_or_default(),
         port: port.public_port?,
-        protocol: match port.typ {
-            Some(PortSummaryTypeEnum::UDP) => Protocol::Udp,
-            Some(PortSummaryTypeEnum::SCTP) => Protocol::Sctp,
-            _ => Protocol::Tcp,
-        },
+        protocol: protocol(&name.unwrap_or_default()),
     })
+}
+
+/// Picks the published ports from the details of a container. The keys are the ones inside of
+/// the container, such as "80/tcp".
+fn all_ports(ports: PortMap) -> Vec<PublishedPort> {
+    let ports = ports.iter().flat_map(|(inside, published)| {
+        let (_, name) = inside.split_once('/').unwrap_or_default();
+        let published = published.iter().flatten();
+        published.filter_map(move |published| {
+            Some(PublishedPort {
+                address: published.host_ip.clone().unwrap_or_default(),
+                port: published.host_port.as_ref()?.parse().ok()?,
+                protocol: protocol(name),
+            })
+        })
+    });
+    ports.collect()
+}
+
+fn protocol(name: &str) -> Protocol {
+    match name {
+        "udp" => Protocol::Udp,
+        "sctp" => Protocol::Sctp,
+        _ => Protocol::Tcp,
+    }
 }
 
 /// Converts an error, and finds out why if Docker couldn't be reached.
@@ -211,7 +266,9 @@ fn is_not_running(error: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bollard::models::{ContainerSummaryNetworkSettings, EndpointSettings};
+    use bollard::models::{
+        ContainerSummaryNetworkSettings, EndpointSettings, PortBinding, PortSummaryTypeEnum,
+    };
 
     #[test]
     fn containers_are_described() {
@@ -243,6 +300,7 @@ mod tests {
             port(Some("0.0.0.0"), Some(8080), Some(PortSummaryTypeEnum::TCP)),
             port(Some("::"), Some(8080), Some(PortSummaryTypeEnum::TCP)),
             port(None, Some(53), Some(PortSummaryTypeEnum::UDP)),
+            port(None, Some(54), None),
             // This one is only open for other containers.
             port(None, None, Some(PortSummaryTypeEnum::TCP)),
         ];
@@ -250,6 +308,7 @@ mod tests {
             published("0.0.0.0", 8080, Protocol::Tcp),
             published("::", 8080, Protocol::Tcp),
             published("", 53, Protocol::Udp),
+            published("", 54, Protocol::Tcp),
         ];
         let id = "4c01db0b339c2f8a";
         assert_eq!(
@@ -259,6 +318,38 @@ mod tests {
 
         assert_eq!(describe(id, &["/shop/db", "/db"], vec![]).0, "db");
         assert_eq!(describe(id, &[], vec![]).0, "4c01db0b339c");
+    }
+
+    #[test]
+    fn details_have_all_ports() {
+        let published = |address: Option<&str>, port: &str| PortBinding {
+            host_ip: address.map(str::to_string),
+            host_port: Some(port.to_string()),
+        };
+        let ports = PortMap::from([
+            (
+                "80/tcp".to_string(),
+                Some(vec![
+                    published(Some("0.0.0.0"), "8080"),
+                    published(Some("::"), "8080"),
+                ]),
+            ),
+            ("53/udp".to_string(), Some(vec![published(None, "5353")])),
+            // These are only open for other containers.
+            ("81/tcp".to_string(), None),
+            ("82/tcp".to_string(), Some(vec![published(None, "")])),
+        ]);
+        let mut found: Vec<_> = all_ports(ports)
+            .into_iter()
+            .map(|port| (port.port, port.protocol, port.address))
+            .collect();
+        found.sort();
+        let expected = [
+            (5353, Protocol::Udp, ""),
+            (8080, Protocol::Tcp, "0.0.0.0"),
+            (8080, Protocol::Tcp, "::"),
+        ];
+        assert_eq!(found, expected.map(|(port, p, a)| (port, p, a.to_string())));
     }
 
     #[test]

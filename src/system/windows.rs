@@ -5,7 +5,7 @@ use crate::Signal;
 use log::info;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::mem::offset_of;
 use std::ptr::null_mut;
 use windows_sys::Wdk::System::Threading::{
@@ -16,8 +16,10 @@ use windows_sys::Win32::Foundation::{
     NO_ERROR, STATUS_SUCCESS, UNICODE_STRING, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_MODULE, MIB_TCP6TABLE_OWNER_MODULE,
+    MIB_TCPROW_OWNER_MODULE, MIB_TCPTABLE_OWNER_MODULE, MIB_UDP6ROW_OWNER_MODULE,
+    MIB_UDP6TABLE_OWNER_MODULE, MIB_UDPROW_OWNER_MODULE, MIB_UDPTABLE_OWNER_MODULE,
+    TCP_TABLE_OWNER_MODULE_LISTENER, UDP_TABLE_OWNER_MODULE,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -36,40 +38,61 @@ const SYSTEM_PID: u32 = 4;
 /// The exit code of processes that killport ends. It's the same as with `taskkill /F`.
 const EXIT_CODE: u32 = 1;
 
+/// Windows gives the times of processes and sockets in units of 100 nanoseconds.
+const SECOND: u64 = 10_000_000;
+
 /// Finds the sockets that listen on the wanted ports.
 pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket>> {
     let mut entries = list_sockets()?;
     entries.retain(|entry| is_wanted(entry.port));
-    // Many programs have a socket for IPv4 and another one for IPv6.
-    entries.sort_unstable();
-    entries.dedup();
     if entries.is_empty() {
         return Ok(vec![]);
     }
 
     let names = list_processes()?;
-    let sockets = entries.into_iter().map(|entry| Socket {
-        port: entry.port,
-        protocol: entry.protocol,
-        owner: match names.get(&entry.pid) {
-            Some(name) => Owner::Process(describe(entry.pid, name.clone())),
-            // The process has ended, but the socket is still there. That's normal for a
-            // moment, or if a program that it started has got the socket, too.
-            None => Owner::Hidden {
-                user: None,
-                needs_permission: false,
+    let mut sockets = vec![];
+    for entry in entries {
+        let name = names.get(&entry.pid);
+        let process = name.map(|name| describe(entry.pid, name.clone()));
+        let socket = Socket {
+            port: entry.port,
+            protocol: entry.protocol,
+            owner: match process.filter(|process| entry.can_belong_to(process)) {
+                Some(process) => Owner::Process(process),
+                // The process has ended, but the socket is still there. That's normal for a
+                // moment, or if a program that it started has got the socket, too.
+                None => Owner::Hidden {
+                    user: None,
+                    needs_permission: false,
+                },
             },
-        },
-    });
-    Ok(sockets.collect())
+        };
+        // Many programs have a socket for IPv4 and another one for IPv6.
+        if !sockets.contains(&socket) {
+            sockets.push(socket);
+        }
+    }
+    Ok(sockets)
 }
 
 /// An entry of a table that Windows returns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Entry {
     port: u16,
     protocol: Protocol,
+    /// The process that opened the socket. It's possible that this one has ended, and that
+    /// another process has got the same ID.
     pid: u32,
+    /// When it did.
+    opened: u64,
+}
+
+impl Entry {
+    /// Whether the process with this ID can be the one that opened the socket. It can't if it
+    /// was started later. The clock isn't exact, and Windows doesn't tell all times.
+    fn can_belong_to(&self, process: &Process) -> bool {
+        process.role == Role::System || self.opened == 0 || process.started <= self.opened + SECOND
+    }
 }
 
 /// Lists all sockets that listen, with the IDs of the processes that they belong to.
@@ -84,7 +107,7 @@ fn list_sockets() -> Result<Vec<Entry>> {
                     size,
                     FALSE,
                     family.into(),
-                    TCP_TABLE_OWNER_PID_LISTENER,
+                    TCP_TABLE_OWNER_MODULE_LISTENER,
                     0,
                 )
             }
@@ -100,7 +123,14 @@ fn list_sockets() -> Result<Vec<Entry>> {
         let table = read_table(|buffer, size| {
             // SAFETY: `size` is the size of the buffer.
             unsafe {
-                GetExtendedUdpTable(buffer, size, FALSE, family.into(), UDP_TABLE_OWNER_PID, 0)
+                GetExtendedUdpTable(
+                    buffer,
+                    size,
+                    FALSE,
+                    family.into(),
+                    UDP_TABLE_OWNER_MODULE,
+                    0,
+                )
             }
         })?;
         entries.extend(if family == AF_INET {
@@ -119,9 +149,9 @@ fn read_table(get_table: impl Fn(*mut c_void, &mut u32) -> u32) -> Result<Vec<u8
     let mut size = 16 * 1024;
     loop {
         // Windows expects memory that is aligned for the numbers in the table.
-        let mut buffer = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
         match get_table(buffer.as_mut_ptr().cast(), &mut size) {
-            NO_ERROR => return Ok(buffer.into_iter().flat_map(u32::to_ne_bytes).collect()),
+            NO_ERROR => return Ok(buffer.into_iter().flat_map(u64::to_ne_bytes).collect()),
             ERROR_INSUFFICIENT_BUFFER => {}
             error => {
                 let error = Error::from_raw_os_error(error as i32);
@@ -134,46 +164,60 @@ fn read_table(get_table: impl Fn(*mut c_void, &mut u32) -> u32) -> Result<Vec<u8
     }
 }
 
-/// Where the fields are in the rows of a table.
+/// Where the rows are in a table, and where the fields are in a row.
 #[derive(Debug, Clone, Copy)]
 struct Layout {
+    rows: usize,
     row_size: usize,
     port: usize,
     pid: usize,
+    opened: usize,
 }
 
 impl Layout {
     const TCP4: Self = Self {
-        row_size: size_of::<MIB_TCPROW_OWNER_PID>(),
-        port: offset_of!(MIB_TCPROW_OWNER_PID, dwLocalPort),
-        pid: offset_of!(MIB_TCPROW_OWNER_PID, dwOwningPid),
+        rows: offset_of!(MIB_TCPTABLE_OWNER_MODULE, table),
+        row_size: size_of::<MIB_TCPROW_OWNER_MODULE>(),
+        port: offset_of!(MIB_TCPROW_OWNER_MODULE, dwLocalPort),
+        pid: offset_of!(MIB_TCPROW_OWNER_MODULE, dwOwningPid),
+        opened: offset_of!(MIB_TCPROW_OWNER_MODULE, liCreateTimestamp),
     };
     const TCP6: Self = Self {
-        row_size: size_of::<MIB_TCP6ROW_OWNER_PID>(),
-        port: offset_of!(MIB_TCP6ROW_OWNER_PID, dwLocalPort),
-        pid: offset_of!(MIB_TCP6ROW_OWNER_PID, dwOwningPid),
+        rows: offset_of!(MIB_TCP6TABLE_OWNER_MODULE, table),
+        row_size: size_of::<MIB_TCP6ROW_OWNER_MODULE>(),
+        port: offset_of!(MIB_TCP6ROW_OWNER_MODULE, dwLocalPort),
+        pid: offset_of!(MIB_TCP6ROW_OWNER_MODULE, dwOwningPid),
+        opened: offset_of!(MIB_TCP6ROW_OWNER_MODULE, liCreateTimestamp),
     };
     const UDP4: Self = Self {
-        row_size: size_of::<MIB_UDPROW_OWNER_PID>(),
-        port: offset_of!(MIB_UDPROW_OWNER_PID, dwLocalPort),
-        pid: offset_of!(MIB_UDPROW_OWNER_PID, dwOwningPid),
+        rows: offset_of!(MIB_UDPTABLE_OWNER_MODULE, table),
+        row_size: size_of::<MIB_UDPROW_OWNER_MODULE>(),
+        port: offset_of!(MIB_UDPROW_OWNER_MODULE, dwLocalPort),
+        pid: offset_of!(MIB_UDPROW_OWNER_MODULE, dwOwningPid),
+        opened: offset_of!(MIB_UDPROW_OWNER_MODULE, liCreateTimestamp),
     };
     const UDP6: Self = Self {
-        row_size: size_of::<MIB_UDP6ROW_OWNER_PID>(),
-        port: offset_of!(MIB_UDP6ROW_OWNER_PID, dwLocalPort),
-        pid: offset_of!(MIB_UDP6ROW_OWNER_PID, dwOwningPid),
+        rows: offset_of!(MIB_UDP6TABLE_OWNER_MODULE, table),
+        row_size: size_of::<MIB_UDP6ROW_OWNER_MODULE>(),
+        port: offset_of!(MIB_UDP6ROW_OWNER_MODULE, dwLocalPort),
+        pid: offset_of!(MIB_UDP6ROW_OWNER_MODULE, dwOwningPid),
+        opened: offset_of!(MIB_UDP6ROW_OWNER_MODULE, liCreateTimestamp),
     };
 }
 
 /// Reads the rows of a table. It starts with the number of rows, and the rest of the buffer
 /// can be unused.
 fn parse_table(table: &[u8], protocol: Protocol, layout: Layout) -> Vec<Entry> {
-    let number = |bytes: &[u8], offset: usize| -> Option<u32> {
+    let number = |bytes: &[u8], offset: usize| {
         let bytes = bytes.get(offset..offset + size_of::<u32>())?;
         bytes.try_into().ok().map(u32::from_ne_bytes)
     };
+    let time = |bytes: &[u8], offset: usize| {
+        let bytes = bytes.get(offset..offset + size_of::<u64>())?;
+        bytes.try_into().ok().map(u64::from_ne_bytes)
+    };
     let count = number(table, 0).unwrap_or_default() as usize;
-    let rows = table.get(size_of::<u32>()..).unwrap_or_default();
+    let rows = table.get(layout.rows..).unwrap_or_default();
     let entries = rows.chunks_exact(layout.row_size).take(count);
     entries
         .filter_map(|row| {
@@ -182,6 +226,7 @@ fn parse_table(table: &[u8], protocol: Protocol, layout: Layout) -> Vec<Entry> {
                 port: u16::from_be(number(row, layout.port)? as u16),
                 protocol,
                 pid: number(row, layout.pid)?,
+                opened: time(row, layout.opened)?,
             })
         })
         // PID 0 isn't a real process. It gets the sockets whose process is gone.
@@ -260,8 +305,7 @@ fn is_critical(process: &Handle) -> bool {
     result != FALSE && is_critical != FALSE
 }
 
-/// Returns when a process was started, in units of 100 nanoseconds. It's 0 if Windows
-/// doesn't tell.
+/// Returns when a process was started. It's 0 if Windows doesn't tell.
 fn start_time(process: &Handle) -> u64 {
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: the handle is valid.
@@ -310,13 +354,18 @@ pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
             return Ok(());
         }
         // SAFETY: the handle is valid.
-        match unsafe { TerminateProcess(handle.0, EXIT_CODE) } {
-            FALSE => Err(Error::last_os_error()),
-            _ => Ok(()),
+        if unsafe { TerminateProcess(handle.0, EXIT_CODE) } != FALSE {
+            return Ok(());
+        }
+        match Error::last_os_error() {
+            // The handle is only valid if it's allowed. So the process is already ending, for
+            // example because the one that started it has just ended.
+            e if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+            e => Err(e),
         }
     });
     match result {
-        // It's an error if the process has already ended.
+        // It's an error if there is no such process anymore.
         Err(_) if !is_running(process) => Ok(()),
         result => result,
     }
@@ -364,7 +413,7 @@ pub(crate) fn command_line(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::ErrorKind;
+    use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};
     use std::thread::sleep;
     use std::time::Duration;
@@ -413,7 +462,7 @@ mod tests {
     fn other_signals_are_an_error() {
         let (mut child, process) = start();
         let error = signal(&process, Signal::HUP).unwrap_err();
-        assert_eq!(error.to_string(), "Windows can't send SIGHUP to a process");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert!(is_running(&process));
         child.kill().unwrap();
         child.wait().unwrap();
@@ -429,53 +478,98 @@ mod tests {
     }
 
     #[test]
+    fn sockets_can_have_the_id_of_another_process() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let entries = list_sockets().unwrap();
+        let entry = entries.iter().find(|entry| entry.port == port).unwrap();
+        let names = list_processes().unwrap();
+        let this = describe(entry.pid, names[&entry.pid].clone());
+        assert_eq!(this.pid, std::process::id());
+        assert!(entry.can_belong_to(&this), "{entry:?} {this:?}");
+
+        // Another process had this ID, and opened the socket a while ago.
+        let opened = this.started - 5 * SECOND;
+        let former = Entry { opened, ..*entry };
+        assert!(!former.can_belong_to(&this));
+
+        // Windows doesn't tell all times, and this ID always belongs to the same process.
+        assert!(
+            Entry {
+                opened: 0,
+                ..*entry
+            }
+            .can_belong_to(&this)
+        );
+        let system = describe(SYSTEM_PID, names[&SYSTEM_PID].clone());
+        assert!(
+            Entry {
+                opened: 1,
+                ..*entry
+            }
+            .can_belong_to(&system)
+        );
+    }
+
+    #[test]
     fn tables_can_be_parsed() {
-        // Each row is a number for each field, and the port is in the order of networks.
-        let table = |rows: &[&[u32]], count: u32| -> Vec<u8> {
-            let numbers = [count].into_iter().chain(rows.concat());
-            numbers.flat_map(u32::to_ne_bytes).collect()
+        // Each row is a number for each field, and the port is in the order of networks. The
+        // time consists of two numbers, and it's followed by 32 or 34 numbers that don't matter.
+        let table = |rows: &[&[u32]], count: u32, rest: usize| -> Vec<u8> {
+            let mut numbers = vec![count, 0];
+            for row in rows {
+                numbers.extend_from_slice(row);
+                numbers.extend(std::iter::repeat_n(9, rest));
+            }
+            numbers.into_iter().flat_map(u32::to_ne_bytes).collect()
         };
         let port = |port: u16| u32::from(port.to_be());
-        let entry = |port, protocol, pid| Entry {
+        let entry = |port, protocol, pid, opened| Entry {
             port,
             protocol,
             pid,
+            opened,
         };
 
         let localhost = u32::from_ne_bytes([127, 0, 0, 1]);
         let tcp4 = table(
             &[
-                &[2, localhost, port(8080), 0, 0, 42],
-                &[2, 0, port(80), 0, 0, 4],
+                &[2, localhost, port(8080), 0, 0, 42, 5, 1],
+                &[2, 0, port(80), 0, 0, 4, 6, 0],
                 // This belongs to nobody, and the last row is unused.
-                &[2, 0, port(81), 0, 0, 0],
-                &[9, 9, 9, 9, 9, 9],
+                &[2, 0, port(81), 0, 0, 0, 0, 0],
+                &[9, 9, 9, 9, 9, 9, 9, 9],
             ],
             3,
+            32,
         );
         assert_eq!(
             parse_table(&tcp4, Protocol::Tcp, Layout::TCP4),
-            [entry(8080, Protocol::Tcp, 42), entry(80, Protocol::Tcp, 4)]
+            [
+                entry(8080, Protocol::Tcp, 42, (1 << 32) + 5),
+                entry(80, Protocol::Tcp, 4, 6)
+            ]
         );
-        let tcp6 = table(&[&[0, 0, 0, 0, 0, port(443), 0, 0, 0, 0, 0, 0, 2, 7]], 1);
+        let row = [0, 0, 0, 0, 0, port(443), 0, 0, 0, 0, 0, 0, 2, 7, 5, 0];
         assert_eq!(
-            parse_table(&tcp6, Protocol::Tcp, Layout::TCP6),
-            [entry(443, Protocol::Tcp, 7)]
+            parse_table(&table(&[&row], 1, 32), Protocol::Tcp, Layout::TCP6),
+            [entry(443, Protocol::Tcp, 7, 5)]
         );
-        let udp4 = table(&[&[0, port(5353), 8]], 1);
+        // There is a gap in front of the time.
+        let row = [0, port(5353), 8, 0, 5, 0];
         assert_eq!(
-            parse_table(&udp4, Protocol::Udp, Layout::UDP4),
-            [entry(5353, Protocol::Udp, 8)]
+            parse_table(&table(&[&row], 1, 34), Protocol::Udp, Layout::UDP4),
+            [entry(5353, Protocol::Udp, 8, 5)]
         );
-        let udp6 = table(&[&[0, 0, 0, 0, 0, port(53), 9]], 1);
+        let row = [0, 0, 0, 0, 0, port(53), 9, 0, 5, 0];
         assert_eq!(
-            parse_table(&udp6, Protocol::Udp, Layout::UDP6),
-            [entry(53, Protocol::Udp, 9)]
+            parse_table(&table(&[&row], 1, 34), Protocol::Udp, Layout::UDP6),
+            [entry(53, Protocol::Udp, 9, 5)]
         );
 
         // The buffer is shorter than it should be.
         assert_eq!(parse_table(&[], Protocol::Tcp, Layout::TCP4), []);
-        let cut = &tcp4[..tcp4.len() - 60];
+        let cut = &tcp4[..2 * size_of::<MIB_TCPROW_OWNER_MODULE>()];
         assert_eq!(parse_table(cut, Protocol::Tcp, Layout::TCP4).len(), 1);
     }
 

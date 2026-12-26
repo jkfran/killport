@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If one process on a port can't be killed, the others still are
 - killport no longer hangs if Docker doesn't respond. It stops looking for containers after 5 seconds and continues with processes, unless you use `--mode container`
 - Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. The containers of a pod share their ports, so killport tells you to stop those yourself
+- On Windows, killport leaves a program alone if it only has the same process ID as the one that opened the port. Windows keeps a port open while another process still uses it, and gives the ID to a new program in the meantime. killport used to kill that one
+- On Linux, killport finds programs whose main thread has ended while others continue
 - On macOS, killport finds programs whose name is long and contains letters such as `é` or `語`. It used to say that nothing was found if macOS had cut the name within such a letter
 
 ### Library

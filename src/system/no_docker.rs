@@ -8,6 +8,8 @@ pub(super) fn list() -> Result<Vec<PublishedContainer>> {
     Err(no_support())
 }
 
+pub(super) fn complete_ports(_: &mut [PublishedContainer]) {}
+
 pub(super) fn signal(_: &Container, _: Option<Signal>) -> Result<()> {
     Err(no_support())
 }

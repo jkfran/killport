@@ -1,14 +1,20 @@
-//! Runs the `killport` command on real containers.
+//! Runs the `killport` command on containers.
 //!
-//! These tests need Docker, or Podman and a `docker` command that uses it. CI runs them with
-//! `cargo test --test containers -- --ignored`.
+//! Most of these tests need Docker, or Podman and a `docker` command that uses it. CI runs them
+//! with `cargo test --test containers -- --ignored`. The tests at the end don't.
+#![cfg(feature = "containers")]
 
 mod common;
 
-use common::{Output, Server, ServerOptions, free_port, killport, open, output_of};
+use common::{
+    Output, Server, ServerOptions, free_port, free_ports, killport, killport_with, open, output_of,
+};
 use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -173,6 +179,27 @@ fn a_program_next_to_a_container_is_killed_too() {
         assert!(!container.is_running(), "{publish}");
         assert!(!server.is_running(), "{publish}");
     }
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn every_port_leads_to_the_container() {
+    // Podman describes neighbouring ports in another way than Docker.
+    let port = free_ports(3);
+    let publish = format!("{port}-{}:80-82", port + 2);
+    let container = Container::start(port, &["--publish", &publish]).wait_for(port);
+    let service = container.service();
+    let lines = |ports: &[u16], result: &str| -> String {
+        let line = |port| format!("{result} {service} listening on port {port}\n");
+        ports.iter().map(line).collect()
+    };
+    let all = [port, port + 1, port + 2];
+    for mode in ["auto", "container"] {
+        let output = killport(format!("--dry-run --mode {mode} {port}-{}", port + 2));
+        output.assert(0, &lines(&all, "Would kill"), "");
+    }
+    killport(port + 1).assert(0, &lines(&[port + 1], "Successfully killed"), "");
+    assert!(!container.is_running());
 }
 
 #[cfg(unix)]
@@ -368,8 +395,6 @@ mod inside {
 #[test]
 #[ignore = "needs Docker"]
 fn a_docker_context_can_be_a_leftover() {
-    use common::{docker_config, killport_with, use_docker_config};
-
     if std::env::var_os("DOCKER_HOST").is_some() {
         eprintln!("skipping: this needs a container in the default Docker");
         return;
@@ -398,4 +423,201 @@ fn a_docker_context_can_be_a_leftover() {
         );
         output.assert(0, &expected, "");
     }
+}
+
+// ─── Without a real Docker ───────────────────────────────────────────────────
+
+/// Creates settings for Docker whose current context points to `host`, or doesn't exist.
+/// Returns the folder for the `DOCKER_CONFIG` variable.
+fn docker_config(folder: &Path, name: &str, host: Option<&str>) -> PathBuf {
+    // Docker finds a context by the SHA-256 of its name, but bollard looks at all of them.
+    let config = folder.join(name);
+    let context = config.join("contexts").join("meta").join(name);
+    fs::create_dir_all(&context).unwrap();
+    let settings = format!(r#"{{"currentContext": "{name}"}}"#);
+    fs::write(config.join("config.json"), settings).unwrap();
+    if let Some(host) = host {
+        let endpoints = format!(r#"{{"docker": {{"Host": "{host}"}}}}"#);
+        let description = format!(r#"{{"Name": "{name}", "Endpoints": {endpoints}}}"#);
+        fs::write(context.join("meta.json"), description).unwrap();
+    }
+    config
+}
+
+/// Answers requests like Docker does. `answer` gets the path of each request. If it returns
+/// nothing, there is no answer. Returns the value for the `DOCKER_HOST` variable.
+#[cfg(unix)]
+fn fake_docker(folder: &Path, answer: impl Fn(&str) -> Option<Value> + Send + 'static) -> String {
+    use std::io::{BufRead, BufReader};
+
+    let socket = folder.join("docker.sock");
+    let listener = open(|| std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    std::thread::spawn(move || {
+        let mut unanswered = vec![];
+        for connection in listener.incoming() {
+            let mut connection = BufReader::new(connection.unwrap());
+            let head: Vec<String> = connection
+                .by_ref()
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let path = head[0].split(' ').nth(1).unwrap();
+            let path = path.split_once('?').map_or(path, |(path, _)| path);
+            match answer(path) {
+                Some(answer) => {
+                    let answer = answer.to_string();
+                    let head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                    let length = answer.len();
+                    let answer = format!("{head}\r\nContent-Length: {length}\r\n\r\n{answer}");
+                    connection.get_mut().write_all(answer.as_bytes()).unwrap();
+                }
+                None => unanswered.push(connection),
+            }
+        }
+    });
+    format!("unix://{}", socket.display())
+}
+
+/// Makes killport use the Docker of a context, no matter what the tests use.
+fn use_docker_config(command: &mut Command, config: impl Into<OsString>) {
+    command
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT");
+    command.env("DOCKER_CONFIG", config.into());
+}
+
+#[test]
+fn containers_can_be_the_only_target() {
+    let port = free_port();
+    let mut server = Server::start([port]);
+    let expected = format!("No container found using port {port}\n");
+    // There is no Docker, or it has no containers.
+    #[cfg(windows)]
+    let hosts = ["npipe:////./pipe/killport-test"];
+    #[cfg(unix)]
+    let folder = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let hosts = [
+        format!("unix://{}/no.sock", folder.path().display()),
+        fake_docker(folder.path(), |_| Some(json!([]))),
+    ];
+    for host in hosts {
+        let output = killport_with(format!("{port} --mode container"), |command| {
+            command.env("DOCKER_HOST", host);
+        });
+        output.assert(2, &expected, "");
+    }
+    assert!(server.is_running());
+}
+
+#[test]
+fn docker_on_another_computer_is_ignored() {
+    let port = free_port();
+    let folder = tempfile::tempdir().unwrap();
+    let remote = TcpListener::bind("127.0.0.1:0").unwrap();
+    remote.set_nonblocking(true).unwrap();
+    let host = format!("tcp://{}", remote.local_addr().unwrap());
+    let config = docker_config(folder.path(), "remote", Some(&host));
+
+    // The result depends on whether this computer has Docker, too.
+    let arguments = format!("{port} --mode container");
+    killport_with(&arguments, |command| {
+        command.env("DOCKER_HOST", &host);
+    });
+    killport_with(&arguments, |command| use_docker_config(command, config));
+    let connection = remote.accept();
+    assert!(connection.is_err(), "{connection:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_can_fail_to_respond() {
+    let folder = tempfile::tempdir().unwrap();
+    let host = fake_docker(folder.path(), |_| None);
+    let config = docker_config(folder.path(), "slow", Some(&host));
+
+    let port = free_ports(2);
+    let server = Server::start([port, port + 1]);
+    let started = Instant::now();
+
+    // It's unknown whether a container uses the ports.
+    let containers = std::thread::spawn({
+        let host = host.clone();
+        move || {
+            killport_with(format!("{port} {} --mode container", port + 1), |command| {
+                command.env("DOCKER_HOST", host);
+            })
+        }
+    });
+    // That's no reason to leave the processes alone.
+    let processes = killport_with(format!("{port}-{}", port + 1), |command| {
+        use_docker_config(command, config);
+    });
+
+    let problem = "Docker didn't respond within 5 seconds";
+    let service = server.service();
+    processes.assert(
+        0,
+        &format!(
+            "Successfully killed {service} listening on port {port}\n\
+             Successfully killed {service} listening on port {}\n",
+            port + 1
+        ),
+        &format!("Containers were not checked: {problem}\n"),
+    );
+    let containers = containers.join().unwrap();
+    containers.assert(1, "", &format!("{problem}\n"));
+    // Docker gets one chance, and not one for each port.
+    assert!(started.elapsed().as_secs() < 9, "{:?}", started.elapsed());
+}
+
+#[cfg(unix)]
+#[test]
+fn podman_does_not_list_all_ports() {
+    // Before version 5.5, the list only has the first one of several neighbouring ports.
+    let port = free_ports(2);
+    let list = json!([{
+        "Id": "4c01db0b339c",
+        "Names": ["/minio"],
+        "Ports": [{"PrivatePort": 9000, "PublicPort": port, "Type": "tcp"}],
+        // This matters if the tests run in a container.
+        "NetworkSettings": {"Networks": {"podman": {"Gateway": "127.0.0.1"}}},
+    }]);
+    let details = json!({"NetworkSettings": {"Ports": {
+        "80/tcp": null,
+        "9000/tcp": [{"HostIp": "", "HostPort": port.to_string()}],
+        "9001/tcp": [{"HostIp": "", "HostPort": (port + 1).to_string()}],
+    }}});
+    let forwarder = Server::with_options(ServerOptions {
+        sockets: &[port, port + 1].map(|port| format!("tcp 127.0.0.1:{port}")),
+        name: Some("rootlessport"),
+        ..Default::default()
+    });
+
+    let run = |details: Option<Value>| {
+        let list = list.clone();
+        let folder = tempfile::tempdir().unwrap();
+        let host = fake_docker(folder.path(), move |path| match path {
+            "/containers/json" => Some(list.clone()),
+            "/containers/4c01db0b339c/json" => details.clone(),
+            _ => panic!("{path}"),
+        });
+        killport_with(format!("--dry-run {port}-{}", port + 1), |command| {
+            command.env("DOCKER_HOST", host);
+        })
+    };
+    let expected = |port| format!("Would kill container 'minio' listening on port {port}\n");
+    let both = format!("{}{}", expected(port), expected(port + 1));
+    run(Some(details)).assert(0, &both, "");
+
+    // A container can hang, and then there are no details.
+    let error = format!(
+        "Port {}: In use by {}, which containers or virtual machines depend on. Stop those \
+         instead, or use --mode process to kill it anyway\n",
+        port + 1,
+        forwarder.service()
+    );
+    run(None).assert(1, &expected(port), &error);
 }
