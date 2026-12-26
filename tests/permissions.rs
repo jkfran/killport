@@ -125,32 +125,82 @@ fn systemd_of_a_user_is_protected() {
     assert_eq!((as_root.code, as_root.stdout.as_str()), (Some(1), ""));
 }
 
+/// Changes the permission to end the processes of all users. An administrator has it, but it's
+/// normally off. PowerShell turns it on for everything that it starts.
+#[cfg(windows)]
+fn change_debug_privilege(attributes: u32) {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_DEBUG_NAME, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        ..Default::default()
+    };
+    let privilege = &mut privileges.Privileges[0];
+    privilege.Attributes = attributes;
+    let luid = &mut privilege.Luid;
+    let mut token = null_mut();
+    // SAFETY: all pointers are valid.
+    unsafe {
+        assert_ne!(LookupPrivilegeValueW(null(), SE_DEBUG_NAME, luid), FALSE);
+        let access = TOKEN_ADJUST_PRIVILEGES;
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), access, &mut token),
+            FALSE
+        );
+        let result = AdjustTokenPrivileges(token, FALSE, &privileges, 0, null_mut(), null_mut());
+        assert_ne!(result, FALSE);
+        CloseHandle(token);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "needs an administrator"]
 fn administrators_can_kill_services() {
-    // This runs a server as the user that most services have.
-    let port = free_port();
-    let task = format!("killport-test-{port}");
-    let server = format!(
-        "powershell -NoProfile -Command $s = [Net.Sockets.TcpListener]::new([Net.IPAddress]\
-         ::Loopback, {port}); $s.Start(); Start-Sleep 100"
-    );
+    use windows_sys::Win32::Security::SE_PRIVILEGE_REMOVED;
+
     let schtasks = |arguments: &[&str]| {
         let output = output_of(Command::new("schtasks").args(arguments));
         assert_eq!(output.code, Some(0), "{output:?}");
     };
-    let start = ["/Create", "/TN", &task, "/TR", &server, "/RU", "SYSTEM"];
-    schtasks(&[&start[..], &["/SC", "ONCE", "/ST", "00:00"]].concat());
-    schtasks(&["/Run", "/TN", &task]);
-    let started = std::time::Instant::now();
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(started.elapsed().as_secs() < 90, "The server didn't start");
-    }
+    // Runs killport on a server of the user that most services have.
+    let killport_on_service = || {
+        let port = free_port();
+        let task = format!("killport-test-{port}");
+        let server = format!(
+            "powershell -NoProfile -Command $s = [Net.Sockets.TcpListener]::new([Net.IPAddress]\
+             ::Loopback, {port}); $s.Start(); Start-Sleep 100"
+        );
+        let create = ["/Create", "/TN", &task, "/TR", &server, "/RU", "SYSTEM"];
+        schtasks(&[&create[..], &["/SC", "ONCE", "/ST", "00:00"]].concat());
+        schtasks(&["/Run", "/TN", &task]);
+        let started = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(started.elapsed().as_secs() < 90, "The server didn't start");
+        }
+        let output = killport(port);
+        // This one can fail, because the server should be gone.
+        output_of(Command::new("schtasks").args(["/End", "/TN", &task]));
+        schtasks(&["/Delete", "/F", "/TN", &task]);
+        output
+    };
 
-    let output = killport(port);
-    schtasks(&["/Delete", "/F", "/TN", &task]);
+    change_debug_privilege(0);
+    let output = killport_on_service();
     let start = "Successfully killed process 'powershell.exe' (PID ";
     assert!(output.stdout.starts_with(start), "{output:?}");
     assert_eq!((output.code, output.stderr.as_str()), (Some(0), ""));
+
+    // Other users don't have it.
+    change_debug_privilege(SE_PRIVILEGE_REMOVED);
+    let output = killport_on_service();
+    let end = "Access is denied. (os error 5). Try again as Administrator\n";
+    assert!(output.stderr.ends_with(end), "{output:?}");
+    assert_eq!((output.code, output.stdout.as_str()), (Some(1), ""));
 }

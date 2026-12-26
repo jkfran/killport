@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{Error, ErrorKind, Result};
 use std::mem::offset_of;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-    NO_ERROR, STATUS_SUCCESS, UNICODE_STRING, WAIT_TIMEOUT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, FILETIME, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, NO_ERROR, STATUS_SUCCESS, TRUE, UNICODE_STRING, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_MODULE, MIB_TCP6TABLE_OWNER_MODULE,
@@ -22,13 +22,18 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     TCP_TABLE_OWNER_MODULE_LISTENER, UDP_TABLE_OWNER_MODULE,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    RevertToSelf, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SecurityImpersonation,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_ACCESS_RIGHTS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-    WaitForSingleObject,
+    GetCurrentThread, GetProcessTimes, IsProcessCritical, OpenProcess, OpenThreadToken,
+    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
 /// The process called System. It has the sockets of drivers, and of programs that use the web
@@ -250,12 +255,80 @@ impl Handle {
         // SAFETY: this has no requirements.
         Self::new(unsafe { OpenProcess(access, FALSE, pid) })
     }
+
+    /// Opens a process in order to end it.
+    fn open_to_end(pid: u32) -> Result<Self> {
+        let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let result = Self::open_process(pid, access);
+        if !result.as_ref().is_err_and(is_denied) {
+            return result;
+        }
+        let Some(_privilege) = DebugPrivilege::turn_on() else {
+            return result;
+        };
+        Self::open_process(pid, access).map_err(|error| {
+            if is_denied(&error) {
+                Error::other("Windows doesn't allow it, not even for Administrators")
+            } else {
+                error
+            }
+        })
+    }
+}
+
+fn is_denied(error: &Error) -> bool {
+    error.kind() == ErrorKind::PermissionDenied
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: nobody else uses the handle.
         unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The permission to end the processes of all users. Administrators have it, but it's off
+/// until a program asks for it.
+struct DebugPrivilege;
+
+impl DebugPrivilege {
+    /// Turns it on for this thread, until the result is dropped. Returns nothing if the user
+    /// isn't an administrator.
+    fn turn_on() -> Option<Self> {
+        let mut privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: LUID::default(),
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: all pointers are valid.
+        unsafe {
+            // The thread gets its own copy of the permissions of the process.
+            if ImpersonateSelf(SecurityImpersonation) == FALSE {
+                return None;
+            }
+            let privilege = Self;
+            LookupPrivilegeValueW(null(), SE_DEBUG_NAME, &mut privileges.Privileges[0].Luid);
+            let mut token = null_mut();
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_ADJUST_PRIVILEGES,
+                TRUE,
+                &mut token,
+            );
+            let token = Handle::new(token).ok()?;
+            AdjustTokenPrivileges(token.0, FALSE, &privileges, 0, null_mut(), null_mut());
+            // This function returns a success even if the user doesn't have the privilege.
+            (GetLastError() == NO_ERROR).then_some(privilege)
+        }
+    }
+}
+
+impl Drop for DebugPrivilege {
+    fn drop(&mut self) {
+        // SAFETY: this has no requirements.
+        unsafe { RevertToSelf() };
     }
 }
 
@@ -348,8 +421,7 @@ pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
     }
 
     info!("Ending '{}' (PID {})", process.name, process.pid);
-    let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
-    let result = Handle::open_process(process.pid, access).and_then(|handle| {
+    let result = Handle::open_to_end(process.pid).and_then(|handle| {
         if !is_handle_of(&handle, process) {
             return Ok(());
         }
@@ -360,7 +432,7 @@ pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
         match Error::last_os_error() {
             // The handle is only valid if it's allowed. So the process is already ending, for
             // example because the one that started it has just ended.
-            e if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+            e if is_denied(&e) => Ok(()),
             e => Err(e),
         }
     });
@@ -470,11 +542,28 @@ mod tests {
 
     #[test]
     fn windows_itself_is_recognized() {
-        let names = list_processes().unwrap();
-        let system = describe(SYSTEM_PID, names[&SYSTEM_PID].clone());
-        assert_eq!(system.role, Role::System);
-        assert!(is_running(&system));
+        // Windows restarts or crashes without these.
+        for (pid, name) in list_processes().unwrap() {
+            if pid == SYSTEM_PID || ["lsass.exe", "wininit.exe"].contains(&name.as_str()) {
+                let process = describe(pid, name);
+                assert_eq!(process.role, Role::System, "{process:?}");
+                assert!(is_running(&process));
+            }
+        }
         assert_eq!(command_line(SYSTEM_PID), None);
+    }
+
+    #[test]
+    fn some_processes_are_out_of_reach() {
+        // Windows doesn't let anyone end this one. The test only opens it.
+        let names = list_processes().unwrap();
+        let (pid, _) = names.iter().find(|(_, name)| *name == "csrss.exe").unwrap();
+        let error = Handle::open_to_end(*pid).err().unwrap();
+        // It depends on the user whether it helps to try again as Administrator.
+        match DebugPrivilege::turn_on() {
+            Some(_) => assert!(error.to_string().ends_with("not even for Administrators")),
+            None => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+        }
     }
 
     #[test]

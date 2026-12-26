@@ -231,7 +231,8 @@ fn not_supported(signal: Signal) -> io::Error {
 fn role_of_program(name: &str) -> Role {
     let name = name.to_ascii_lowercase();
     match name.strip_suffix(".exe").unwrap_or(&name) {
-        "launchd" | "systemd" => Role::System,
+        // Windows restarts if there is no lsass.
+        "launchd" | "lsass" | "systemd" => Role::System,
         // Docker
         "containerd" | "docker-proxy" | "dockerd" | "rootlesskit" | "vpnkit" | "vpnkit-bridge" => {
             Role::ContainerRuntime

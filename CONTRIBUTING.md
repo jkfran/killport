@@ -47,7 +47,7 @@ Some tests need more than Rust, so they only run if you ask for them:
 docker pull nginx:alpine
 cargo test --test containers -- --ignored
 
-# Needs Linux or macOS, and sudo without a password
+# Needs sudo without a password, or an administrator on Windows
 cargo test --test permissions -- --ignored
 ```
 

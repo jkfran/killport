@@ -146,10 +146,15 @@ fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
             "In use by {service}, which killport can't see. \
              It can be a part of the kernel, or run in a container"
         ),
-        KillError::Refused(Refusal::System) if cfg!(windows) => format!(
-            "In use by {service}, which is a part of Windows. \
-             If it's a website, stop it in IIS or in the program that runs it"
-        ),
+        KillError::Refused(Refusal::System) if cfg!(windows) => {
+            // This one has the web server that is part of Windows.
+            let hint = if pid == Some(4) {
+                ". If it's a website, stop it in IIS or in the program that runs it"
+            } else {
+                ""
+            };
+            format!("In use by {service}, which is a part of Windows{hint}")
+        }
         KillError::Refused(Refusal::System) if cfg!(target_os = "macos") => format!(
             "In use by {service}, which starts a service when it's needed. \
              Turn off the service instead, in System Settings or with launchctl"
