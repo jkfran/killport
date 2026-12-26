@@ -109,6 +109,16 @@ jobs:
             exit 0
           fi
 
+          # It's too soon for another release. Whoever starts this by hand doesn't want to wait.
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ -n "$LAST_TAG" ]; then
+            RELEASED_AT=$(git log -1 --format=%ct "$LAST_TAG")
+            if [ $(($(date +%s) - RELEASED_AT)) -lt $((14 * 86400)) ]; then
+              echo "$LAST_TAG is less than two weeks old; skipping until next month."
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
           # Only what is part of the program matters. A better README can wait.
           NEW_COMMITS=0
           if [ -n "$LAST_TAG" ]; then

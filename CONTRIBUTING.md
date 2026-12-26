@@ -68,4 +68,4 @@ This is for maintainers:
 2. In [CHANGELOG.md](CHANGELOG.md), give the changes a heading with the version and the date, such as `## [2.2.0] - 2027-02-03`. It goes below `## [Unreleased]`, which stays there for the next changes.
 3. Merge that. When all checks on `main` have passed, a workflow publishes the version on crates.io and GitHub. If you want to wait with that, write `## [2.2.0] - Unreleased`, and replace that with the date later.
 
-On the first day of each month, another workflow updates the dependencies, and releases that as a patch version. It includes fixes that nobody has released yet. If there are other changes under "Unreleased", it fails, because someone has to choose the version for them.
+On the first day of each month, another workflow updates the dependencies, and releases that as a patch version, unless the last release is less than two weeks old. It includes fixes that nobody has released yet. If there are other changes under "Unreleased", it fails, because someone has to choose the version for them.
