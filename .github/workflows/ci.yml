@@ -54,6 +54,7 @@ jobs:
       # Libraries can leave out parts of killport.
       - run: cargo clippy --lib --no-default-features -- -D warnings
       - run: cargo clippy --lib --no-default-features --features containers -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features cli -- -D warnings
 
   # ──────────────────────────────────────────────
   # Job 3: Tests (all platforms, multiple Rust versions)
@@ -80,8 +81,7 @@ jobs:
           key: test-${{ matrix.os }}-${{ matrix.rust }}
       - name: Run the tests
         run: cargo test
-      - name: Run the tests that need sudo
-        if: runner.os != 'Windows'
+      - name: Run the tests that need sudo, or an administrator
         run: cargo test --test permissions -- --ignored --show-output
 
   # ──────────────────────────────────────────────
@@ -103,25 +103,25 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-static
-      - name: Run the tests
-        run: cargo test
-      - name: Run the tests that need Docker
-        run: |
-          docker pull nginx:alpine
-          cargo test --test containers -- --ignored --show-output
+      - run: cargo test
 
   # ──────────────────────────────────────────────
-  # Job 5: Docker Integration Tests, and the same with Podman
+  # Job 5: Docker Integration Tests, and the same with Podman. Some of them run
+  # killport in a container, which only works with a static build.
   # ──────────────────────────────────────────────
   docker-tests:
     name: Docker Integration Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
+      RUSTFLAGS: -C linker=rust-lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: docker-tests
