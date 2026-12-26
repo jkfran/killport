@@ -124,7 +124,7 @@ impl Killport {
         let found = search.look()?;
         if !search.ignored.is_empty() {
             warn!(
-                "Ignoring containers of the host, because they don't use the ports of this \
+                "Ignoring containers of the host, because they don't seem to use the ports of this \
                  container: '{}'. The mode 'container' includes them",
                 search.ignored.join("', '")
             );

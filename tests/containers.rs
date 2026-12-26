@@ -308,9 +308,39 @@ fn a_container_does_not_come_back() {
 
 #[test]
 #[ignore = "needs Docker"]
+fn a_check_of_the_health_can_be_running() {
+    // That's normal if a server hangs. Podman has words of its own for the health then:
+    // "stopped" if the container ends during the check, and "reset" after a pause.
+    let port = free_port();
+    let publish = format!("{port}:80");
+    let mut options = vec!["--publish", &publish];
+    options.extend(["--health-cmd", "touch /tmp/checked; sleep 60"]);
+    options.extend(["--health-interval", "1s", "--health-timeout", "60s"]);
+    for option in ["", "--graceful"] {
+        let container = Container::start(port, &options).wait_for(port);
+        let started = Instant::now();
+        while run("docker", &["exec", &container.name, "ls", "/tmp/checked"]).code != Some(0) {
+            assert!(started.elapsed().as_secs() < 20, "There is no check");
+            sleep(Duration::from_millis(50));
+        }
+        if option == "--graceful" {
+            for command in ["pause", "unpause"] {
+                let output = run("docker", &[command, &container.name]);
+                assert_eq!(output.code, Some(0), "{output:?}");
+            }
+        }
+        let service = container.service();
+        let expected = format!("Successfully killed {service} listening on port {port}\n");
+        killport(format!("{port} {option}")).assert(0, &expected, "");
+        assert!(!container.is_running());
+    }
+}
+
+#[test]
+#[ignore = "needs Docker"]
 fn containers_can_share_a_network() {
     if !run("docker", &["version"]).stdout.contains("Podman") {
-        eprintln!("skipping: only Podman has pods");
+        eprintln!("skipping: Docker only lists the port for one of them");
         return;
     }
     let podman = |arguments: &[&str]| {
@@ -318,34 +348,48 @@ fn containers_can_share_a_network() {
         assert_eq!(output.code, Some(0), "{output:?}");
     };
 
-    // The port belongs to the pod, so it isn't known which container uses it. It could be the
-    // database, too.
-    let port = free_port();
-    let pod = format!("killport-test-{port}");
-    let [app, db] = ["app", "db"].map(|name| format!("{pod}-{name}"));
-    let publish = format!("{port}:80");
-    podman(&["pod", "create", "--name", &pod, "--publish", &publish]);
-    podman(&["run", "--detach", "--pod", &pod, "--name", &app, IMAGE]);
-    podman(&[
-        "run", "--detach", "--pod", &pod, "--name", &db, IMAGE, "sleep", "60",
-    ]);
+    // It isn't known which container uses the port. It could be the database, too.
+    for is_pod in [true, false] {
+        let port = free_port();
+        let pod = format!("killport-test-{port}");
+        let [app, db] = ["app", "db"].map(|name| format!("{pod}-{name}"));
+        let publish = format!("--publish={port}:80");
+        let network = if is_pod {
+            podman(&["pod", "create", "--name", &pod, &publish]);
+            podman(&["run", "--detach", "--pod", &pod, "--name", &app, IMAGE]);
+            format!("--pod={pod}")
+        } else {
+            podman(&["run", "--detach", &publish, "--name", &app, IMAGE]);
+            format!("--network=container:{app}")
+        };
+        podman(&[
+            "run", "--detach", &network, "--name", &db, IMAGE, "sleep", "60",
+        ]);
 
-    let output = killport(port);
-    let states = [&app, &db].map(|name| {
-        let format = ["inspect", "--format", "{{.State.Running}}", name];
-        run("podman", &format).stdout
-    });
-    podman(&["pod", "rm", "--force", &pod]);
-    for name in [app, db] {
-        let line = format!(
-            "Port {port}: In use by container '{name}', or by another one of its pod. killport \
-             can't tell which one it is, so stop the pod instead, for example with 'podman pod \
-             stop'\n"
-        );
-        assert!(output.stderr.contains(&line), "{output:?}");
+        let output = killport(port);
+        let states = [&app, &db].map(|name| {
+            let format = ["inspect", "--format", "{{.State.Running}}", name];
+            run("podman", &format).stdout
+        });
+        // The first container can only be removed after the second one.
+        let remove = ["rm", "--force", "--time=0"];
+        if is_pod {
+            podman(&[&["pod"], &remove[..], &[&pod]].concat());
+        } else {
+            podman(&[&remove[..], &[&db]].concat());
+            podman(&[&remove[..], &[&app]].concat());
+        }
+        for name in [app, db] {
+            let line = format!(
+                "Port {port}: In use by container '{name}', or by another one that shares its \
+                 network. killport can't tell which one it is, so stop it yourself, for example \
+                 with 'podman stop', or with 'podman pod stop' if it's a pod\n"
+            );
+            assert!(output.stderr.contains(&line), "{output:?}");
+        }
+        assert_eq!((output.code, output.stdout), (Some(1), String::new()));
+        assert_eq!(states, ["true\n", "true\n"]);
     }
-    assert_eq!((output.code, output.stdout), (Some(1), String::new()));
-    assert_eq!(states, ["true\n", "true\n"]);
 }
 
 /// These run killport itself in a container. Other builds of it need a C library that the image
@@ -396,7 +440,7 @@ mod inside {
         // On the network of killport, nothing uses this port.
         let nothing = format!("No service found using port {port}\n");
         let ignored = format!(
-            "Ignoring containers of the host, because they don't use the ports of this \
+            "Ignoring containers of the host, because they don't seem to use the ports of this \
              container: '{}'. The mode 'container' includes them\n",
             container.name
         );
@@ -558,9 +602,7 @@ fn fake_docker(socket: &Path, answer: impl Fn(&str) -> Option<Value> + Send + 's
                 .map(Result::unwrap)
                 .take_while(|line| !line.is_empty())
                 .collect();
-            let path = head[0].split(' ').nth(1).unwrap();
-            let path = path.split_once('?').map_or(path, |(path, _)| path);
-            match answer(path) {
+            match answer(head[0].split(' ').nth(1).unwrap()) {
                 Some(answer) => {
                     let (status, answer) = match answer {
                         Value::Null => ("404 Not Found", json!({"message": "no such container"})),
@@ -701,7 +743,7 @@ fn docker_can_refuse_to_kill() {
             Some(match path {
                 "/containers/json" if is_running || !was_asked.load(SeqCst) => list.clone(),
                 "/containers/json" => json!([]),
-                "/containers/web/kill" => {
+                "/containers/web/kill?signal=SIGKILL" => {
                     was_asked.store(true, SeqCst);
                     json!("cannot kill container: web: permission denied")
                 }
@@ -728,6 +770,63 @@ fn docker_can_refuse_to_kill() {
 
 #[cfg(unix)]
 #[test]
+fn answers_can_have_unknown_parts() {
+    // Podman has states of health that Docker doesn't have. killport doesn't need them.
+    let port = free_port();
+    let ports = json!([{"PrivatePort": 80, "PublicPort": port, "Type": "tcp"}]);
+    let mut container = describe("web", OWN_GATEWAY, &ports);
+    container["Id"] = json!("4c01db0b339c");
+    container["Health"] = json!({"Status": "reset"});
+    let unknown = json!({"Config": {"StopSignal": "SIGQUIT"}, "State": "unknown"});
+    for (option, signal, details) in [
+        ("", "SIGKILL", None),
+        ("--graceful", "SIGQUIT", None),
+        ("", "SIGKILL", Some(unknown)),
+        ("", "SIGKILL", Some(json!([]))),
+    ] {
+        let list = json!([container]);
+        let is_clear = details.is_none();
+        let was_killed = AtomicBool::new(false);
+        let kill = format!("/containers/4c01db0b339c/kill?signal={signal}");
+        let folder = tempfile::tempdir().unwrap();
+        let host = fake_docker(&folder.path().join("docker.sock"), move |path| {
+            let is_running = !was_killed.load(SeqCst);
+            Some(match path {
+                "/containers/json" if is_running => list.clone(),
+                "/containers/json" => json!([]),
+                "/containers/4c01db0b339c/json" => details.clone().unwrap_or_else(|| {
+                    let health = if is_running { "reset" } else { "stopped" };
+                    json!({
+                        "Config": {"StopSignal": "SIGQUIT"},
+                        "State": {"Running": is_running, "Health": {"Status": health}},
+                    })
+                }),
+                path if path == kill => {
+                    was_killed.store(true, SeqCst);
+                    json!({})
+                }
+                _ => panic!("{path}"),
+            })
+        });
+        let output = killport_with(format!("{port} {option}"), |command| {
+            command.env("DOCKER_HOST", host);
+        });
+        if is_clear {
+            let success = format!("Successfully killed container 'web' listening on port {port}\n");
+            output.assert(0, &success, "");
+        } else {
+            // It has to know whether the container has stopped.
+            let start = format!(
+                "Port {port}: Failed to kill container 'web': Docker didn't give a proper answer: "
+            );
+            assert!(output.stderr.starts_with(&start), "{output:?}");
+            assert_eq!((output.code, output.stdout), (Some(1), String::new()));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn docker_can_give_strange_answers() {
     for (answer, cause) in [
         // The error depends on the moment when the connection ends.
@@ -740,6 +839,14 @@ fn docker_can_give_strange_answers() {
         (
             "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n[{",
             "end of file",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            "expected a sequence",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n[\"container 1\"]",
+            "expected struct",
         ),
     ] {
         let folder = tempfile::tempdir().unwrap();
@@ -802,6 +909,8 @@ fn the_answers_of_docker_stay_private() {
 #[cfg(unix)]
 #[test]
 fn podman_is_found_without_a_setting() {
+    use std::os::unix::fs::PermissionsExt;
+
     if is_docker_running() {
         eprintln!("skipping: killport would use the default Docker");
         return;
@@ -817,19 +926,51 @@ fn podman_is_found_without_a_setting() {
     };
     let folder = tempfile::tempdir().unwrap();
     fs::create_dir(folder.path().join("podman")).unwrap();
-    let socket = folder.path().join("podman").join(name);
-    fake_docker(&socket, move |path| match path {
+    let podman = folder.path().join("podman").join(name);
+    fake_docker(&podman, move |path| match path {
+        "/_ping" => Some(json!({})),
         "/containers/json" => Some(list.clone()),
         "/version" => Some(json!({"Components": [{"Name": "Podman Engine"}]})),
         "/containers/web/json" => Some(json!({})),
         _ => panic!("{path}"),
     });
-    let output = killport_with(format!("--dry-run {port}"), |command| {
-        use_docker_config(command, folder.path());
-        command.env(variable, folder.path());
-    });
+    let run = |mode: &str, config: &Path| {
+        killport_with(format!("--dry-run --mode {mode} {port}"), |command| {
+            use_docker_config(command, config);
+            command.env(variable, folder.path());
+        })
+    };
     let expected = format!("Would kill container 'web' listening on port {port}\n");
-    output.assert(0, &expected, "");
+    for mode in ["auto", "container"] {
+        run(mode, folder.path()).assert(0, &expected, "");
+    }
+
+    // It's the same if there is a Docker that this user may not use.
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipping the rest: root may use everything");
+        return;
+    }
+    let docker = folder.path().join("docker.sock");
+    let _listener = open(|| UnixListener::bind(&docker).unwrap());
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o000)).unwrap();
+    let host = format!("unix://{}", docker.display());
+    let config = docker_config(folder.path(), "forbidden", Some(&host));
+    for mode in ["auto", "container"] {
+        run(mode, &config).assert(0, &expected, "");
+    }
+
+    // Without Podman, that's the problem.
+    fs::remove_file(podman).unwrap();
+    let real = format!("/run/user/{}/podman/podman.sock", nix::unistd::geteuid());
+    if Path::new(&real).exists() {
+        eprintln!("skipping the rest: there is a real Podman, which killport finds, too");
+        return;
+    }
+    let error = format!(
+        "You don't have permission to use Docker. Try again with {}\n",
+        common::sudo()
+    );
+    run("container", &config).assert(1, "", &error);
 }
 
 #[cfg(unix)]
@@ -899,11 +1040,16 @@ fn podman_does_not_list_all_ports() {
         describe("job", OWN_GATEWAY, &json!([])),
         describe("minio", OWN_GATEWAY, &first),
     ]);
-    let details = json!({"NetworkSettings": {"Ports": {
+    let ports = json!({
         "80/tcp": null,
         "9000/tcp": [{"HostIp": "", "HostPort": port.to_string()}],
         "9001/tcp": [{"HostIp": "", "HostPort": (port + 1).to_string()}],
-    }}});
+    });
+    let details = json!({
+        "NetworkSettings": {"Ports": ports},
+        // Docker doesn't have this one.
+        "State": {"Running": true, "Health": {"Status": "reset"}},
+    });
     let forwarder = Server::with_options(ServerOptions {
         sockets: &[port, port + 1].map(|port| format!("tcp 127.0.0.1:{port}")),
         name: Some("rootlessport"),

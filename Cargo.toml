@@ -34,7 +34,7 @@ cli = [
   "dep:serde_json",
 ]
 # Finds and kills containers with Docker's API.
-containers = ["dep:bollard", "dep:tokio"]
+containers = ["dep:bollard", "dep:serde", "dep:serde_json", "dep:tokio"]
 
 [[bin]]
 name = "killport"
@@ -65,7 +65,7 @@ clap = { version = "4.6.10", features = ["derive"], optional = true }
 serde = { version = "1.0.228", features = ["derive"], optional = true }
 serde_json = { version = "1.0.145", optional = true }
 
-bollard = { version = "0.22.0", optional = true }
+bollard = { version = "0.22.0", features = ["json_data_content"], optional = true }
 tokio = { version = "1.55.0", features = ["rt", "time"], optional = true }
 
 [target.'cfg(unix)'.dependencies]

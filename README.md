@@ -203,20 +203,20 @@ It refuses to kill some things, and tells you what to do instead:
 - **systemd, launchd, and parts of Windows.** They can listen on a port for a service that only starts when it's needed. Killing them can end your session, stop other services, or restart the computer.
 - **What containers and virtual machines depend on**, such as Docker Desktop, the virtual machine of Colima, WSL, or VirtualBox. Use `--mode process` to kill it anyway.
 - **Programs that could forward the port to a container**, as far as killport can tell. It can also be a program that already had the port, because Colima and OrbStack start the container anyway. Use `--mode process` to kill it.
-- **Containers that share a network**, like those of a Podman pod. It's impossible to tell which one uses the port. Stop the pod instead.
+- **Containers that share a network**, like those of a Podman pod. It's impossible to tell which one uses the port. Stop the right one yourself, or the whole pod.
 - **Programs that got the port from another user.** Every user can pass an open port on to a program that accepts such things, and wait until root kills it. Find out what it is before you use `kill`.
 
 ### Container runtimes
 
 killport uses the same Docker as the `docker` command: the socket that `DOCKER_HOST` or the current Docker context points to. That covers Docker Desktop, OrbStack and Colima. Docker on other computers is ignored, and so is every other `tcp://` or `ssh://` address.
 
-If Docker isn't running, killport uses Podman. On macOS, it finds Podman's default machine. On Linux, start the Docker-compatible API of Podman first:
+If Docker isn't running, or you don't have the permission to use it, killport uses Podman. On macOS, it finds Podman's default machine. On Linux, start the Docker-compatible API of Podman first:
 
 ```sh
 systemctl --user enable --now podman.socket
 ```
 
-If both are running, killport uses Docker, unless you point `DOCKER_HOST` to Podman. This is its address on Linux:
+If you can use both, killport uses Docker, unless you point `DOCKER_HOST` to Podman. This is its address on Linux:
 
 ```sh
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
@@ -226,7 +226,7 @@ export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 
 killport also works in a container, such as a CI job or a dev container:
 
-- It frees the ports of this container. If it can use the Docker of the host, it ignores the containers of the host, unless you use `--mode container`. It tells you if one of them has the same port.
+- It frees the ports of this container. If it can use the Docker of the host, it ignores the containers of the host, unless you use `--mode container`. It tells you if one of them has the same port. In Toolbox and Distrobox, you need that mode for the containers of rootless Podman, although they use the network of the host.
 - The main process of the container can't be killed from inside. Stop the container instead.
 - Root can only see which ports the processes of other users have if the container was started with `--cap-add SYS_PTRACE`. The workers of servers such as nginx are an exception.
 

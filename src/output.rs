@@ -154,8 +154,9 @@ fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
              Stop those instead, or use --mode process to kill it anyway"
         ),
         KillError::Refused(Refusal::SharedNetwork) => format!(
-            "In use by {service}, or by another one of its pod. killport can't tell which one \
-             it is, so stop the pod instead, for example with 'podman pod stop'"
+            "In use by {service}, or by another one that shares its network. killport can't tell \
+             which one it is, so stop it yourself, for example with 'podman stop', or with \
+             'podman pod stop' if it's a pod"
         ),
         KillError::Refused(Refusal::ForeignPort) => format!(
             "In use by {service}, which got the port from a program of another user. That can be \

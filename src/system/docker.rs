@@ -9,6 +9,8 @@ use bollard::query_parameters::{
     InspectContainerOptions, KillContainerOptions, ListContainersOptions,
 };
 use log::{debug, info};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use std::io::{Error, ErrorKind, Result};
 use std::iter::successors;
 use std::net::{IpAddr, UdpSocket};
@@ -29,7 +31,8 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) fn list() -> Result<Vec<PublishedContainer>> {
     // Docker could look for a port by itself, but Podman can't.
     let list = ask(RESPONSE_TIMEOUT, async |docker| {
-        docker.list_containers(None::<ListContainersOptions>).await
+        let options = None::<ListContainersOptions>;
+        read_parts(docker.list_containers(options).await, parts_of_list)
     });
     match list {
         Ok(list) => {
@@ -123,7 +126,45 @@ async fn inspect(
     container: &Container,
 ) -> std::result::Result<ContainerInspectResponse, DockerError> {
     let options = None::<InspectContainerOptions>;
-    docker.inspect_container(&container.id, options).await
+    let details = docker.inspect_container(&container.id, options).await;
+    read_parts(details, parts_of_details)
+}
+
+/// Gives an answer that bollard rejects another chance, with only the parts that killport needs.
+///
+/// A single value that bollard doesn't know is enough for that. Podman has some of its own, for
+/// the health of a container for example.
+fn read_parts<T: DeserializeOwned>(
+    answer: std::result::Result<T, DockerError>,
+    pick: impl Fn(&Value) -> Option<Value>,
+) -> std::result::Result<T, DockerError> {
+    let Err(DockerError::JsonDataError { contents, .. }) = &answer else {
+        return answer;
+    };
+    let all: Option<Value> = serde_json::from_str(contents).ok();
+    let parts = all.and_then(|all| pick(&all));
+    let result = parts.and_then(|parts| serde_json::from_value(parts).ok());
+    result.map_or(answer, Ok)
+}
+
+fn parts_of_list(list: &Value) -> Option<Value> {
+    let parts = |container: &Value| {
+        Some(json!({
+            "Id": container.get("Id")?,
+            "Names": container.get("Names"),
+            "NetworkSettings": container.get("NetworkSettings"),
+            "Ports": container.get("Ports"),
+        }))
+    };
+    list.as_array()?.iter().map(parts).collect()
+}
+
+fn parts_of_details(details: &Value) -> Option<Value> {
+    Some(json!({
+        "Config": {"StopSignal": details.pointer("/Config/StopSignal")},
+        "NetworkSettings": {"Ports": details.pointer("/NetworkSettings/Ports")},
+        "State": {"Running": details.pointer("/State/Running")?},
+    }))
 }
 
 /// Whether the error means that there is no such container.
@@ -157,8 +198,8 @@ fn ask<T>(
 }
 
 /// Connects to the Docker that the `docker` command uses: the one `DOCKER_HOST` points to,
-/// or else the one of the current context (Docker Desktop, Colima, etc). If it isn't running,
-/// there can still be a Podman.
+/// or else the one of the current context (Docker Desktop, Colima, etc). If it isn't running, or
+/// if the user may not use it, there can still be a Podman.
 ///
 /// Either can also be on another computer. Those are ignored, because their containers have
 /// nothing to do with the ports of this one.
@@ -169,14 +210,22 @@ async fn connect() -> std::result::Result<Docker, DockerError> {
     }
 
     // The current context can be a leftover, while another Docker is running.
-    let candidates = [docker, Docker::connect_with_socket_defaults()];
+    let candidates = [
+        docker,
+        Docker::connect_with_socket_defaults(),
+        connect_to_podman(),
+    ];
+    let mut forbidden = None;
     for docker in candidates.into_iter().flatten() {
-        let ping = docker.ping().await.map_err(to_io_error);
-        if !ping.is_err_and(|e| is_not_running(&e)) {
-            return Ok(docker);
+        match docker.ping().await.map_err(to_io_error) {
+            Err(e) if is_not_running(&e) => {}
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                forbidden.get_or_insert(docker);
+            }
+            _ => return Ok(docker),
         }
     }
-    connect_to_podman()
+    forbidden.map_or_else(connect_to_podman, Ok)
 }
 
 #[cfg(target_os = "linux")]
@@ -404,6 +453,42 @@ mod tests {
             (8080, Protocol::Tcp, "::"),
         ];
         assert_eq!(found, expected.map(|(port, p, a)| (port, p, a.to_string())));
+    }
+
+    #[test]
+    fn unknown_values_do_no_harm() {
+        fn read<T: DeserializeOwned>(answer: &Value, pick: fn(&Value) -> Option<Value>) -> T {
+            let contents = answer.to_string();
+            let error = serde_json::from_str::<T>(&contents).err().unwrap();
+            let error = DockerError::JsonDataError {
+                message: error.to_string(),
+                column: error.column(),
+                contents,
+            };
+            read_parts(Err(error), pick).unwrap()
+        }
+
+        let health = json!({"Status": "strange"});
+        let mut container = json!({
+            "Id": "4c01db0b339c2f8a",
+            "Names": ["/web"],
+            "NetworkSettings": {"Networks": {"podman": {"Gateway": "10.88.0.1"}}},
+            "Ports": [{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}],
+        });
+        let expected: ContainerSummary = serde_json::from_value(container.clone()).unwrap();
+        container["Health"] = health.clone();
+        let list: Vec<ContainerSummary> = read(&json!([container]), parts_of_list);
+        assert_eq!(list, [expected]);
+
+        let mut details = json!({
+            "Config": {"StopSignal": "SIGQUIT"},
+            "NetworkSettings": {"Ports": {"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}},
+            "State": {"Running": true},
+        });
+        let expected: ContainerInspectResponse = serde_json::from_value(details.clone()).unwrap();
+        details["State"]["Health"] = health;
+        let found: ContainerInspectResponse = read(&details, parts_of_details);
+        assert_eq!(found, expected);
     }
 
     #[test]
