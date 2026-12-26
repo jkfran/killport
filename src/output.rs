@@ -219,9 +219,21 @@ fn sudo() -> String {
     // not where Cargo, Homebrew or `install.sh` put them.
     let path = std::env::current_exe().unwrap_or_default();
     if cfg!(target_os = "linux") && !path.starts_with("/usr/bin") {
-        format!("sudo {}", path.display())
+        format!("sudo {}", quoted(&path.to_string_lossy()))
     } else {
         "sudo".to_string()
+    }
+}
+
+/// Returns what to type in a shell for this path.
+fn quoted(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/._-+@".contains(c))
+    {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
     }
 }
 
@@ -352,6 +364,25 @@ pub fn print_json(entries: &[Entry]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn paths_are_quoted_if_necessary() {
+        for (path, expected) in [
+            (
+                "/home/me/.cargo/bin/killport",
+                "/home/me/.cargo/bin/killport",
+            ),
+            (
+                "/opt/killport-2.1.0/killport",
+                "/opt/killport-2.1.0/killport",
+            ),
+            ("/home/josé/killport", "/home/josé/killport"),
+            ("/home/me/my tools/killport", "'/home/me/my tools/killport'"),
+            ("/tmp/$(id);it's/killport", r"'/tmp/$(id);it'\''s/killport'"),
+        ] {
+            assert_eq!(quoted(path), expected);
+        }
+    }
 
     fn entry(status: Status) -> Entry {
         Entry {

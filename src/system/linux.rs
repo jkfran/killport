@@ -316,7 +316,6 @@ mod tests {
     use super::*;
     use crate::system::unix::tests::wait_until;
     use std::io::{BufRead, BufReader};
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     #[test]
@@ -394,11 +393,15 @@ mod tests {
 
     #[test]
     fn command_lines_can_be_long() {
-        let mut command = Command::new("sleep");
-        let mut child = command.arg0("x".repeat(100_000)).arg("60").spawn().unwrap();
+        // It ends when the input is closed.
+        let mut child = Command::new("sh")
+            .args(["-c", "read -r line", &"x".repeat(100_000)])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let title = || command_line(child.id()).unwrap();
         // It takes a moment until the program has started.
-        wait_until(|| title().starts_with('x'));
+        wait_until(|| title().starts_with("sh -c"));
         let length = title().len();
         child.kill().unwrap();
         child.wait().unwrap();

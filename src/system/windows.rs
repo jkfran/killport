@@ -109,8 +109,12 @@ fn find_heirs(
 ) -> Vec<Process> {
     // If another process has got the ID, what it has started is newer than itself.
     let successor = find_process(entry.pid).map_or(u64::MAX, |process| process.started);
-    let children = listed.iter().filter(|(_, child)| child.parent == entry.pid);
-    let children = children.filter_map(|(pid, _)| find_process(*pid));
+    // The console of a program is a process that it has started, too, but gets no sockets.
+    let is_console = |name: &str| name.eq_ignore_ascii_case("conhost.exe");
+    let children = listed
+        .iter()
+        .filter(|(_, child)| child.parent == entry.pid && !is_console(&child.name))
+        .filter_map(|(pid, _)| find_process(*pid));
     // A child only gets the sockets that are already open.
     let was_open = |child: &Process| child.started + SECOND >= entry.opened;
     let mut heirs: Vec<Process> = children
@@ -136,8 +140,8 @@ impl Entry {
     /// Whether the process with this ID can be the one that opened the socket. It can't if it
     /// was started later.
     fn can_belong_to(&self, process: &Process, now: u64) -> bool {
-        // Windows doesn't tell all times.
-        if process.role == Role::System || self.opened == 0 || process.started == 0 {
+        // Windows doesn't tell all times. The system itself always has the same ID.
+        if process.pid == SYSTEM_PID || self.opened == 0 || process.started == 0 {
             return true;
         }
         // A time in the future is from before the clock was set back, which is normal after the
@@ -776,19 +780,22 @@ mod tests {
         };
         // Each process has an ID, the one of its parent, and the time of its start. This returns
         // the process that has the socket, or those that could have it.
-        let owner = |processes: &[(u32, u32, u64)]| -> std::result::Result<u32, Vec<u32>> {
+        let name = |pid| match pid {
+            55 => "conhost.exe".to_string(),
+            _ => "python.exe".to_string(),
+        };
+        let find_owner_in = |processes: &[(u32, u32, u64)], role: Role| {
             let listed = processes.iter().map(|(pid, parent, _)| {
-                let name = "python.exe".to_string();
-                let parent = *parent;
+                let (name, parent) = (name(*pid), *parent);
                 (*pid, ListedProcess { name, parent })
             });
             let mut find_process = |pid| {
                 let process = processes.iter().find(|process| process.0 == pid)?;
                 Some(Process {
                     pid,
-                    name: "python.exe".to_string(),
+                    name: name(pid),
                     started: process.2 * SECOND,
-                    role: Role::Program,
+                    role,
                 })
             };
             match find_owner(&entry, &listed.collect(), &mut find_process) {
@@ -798,13 +805,17 @@ mod tests {
                 }
             }
         };
-        let children = [(53, 42, 101), (52, 42, 99)];
+        let owner = |processes: &[(u32, u32, u64)]| find_owner_in(processes, Role::Program);
+        let children = [(53, 42, 101), (52, 42, 99), (55, 42, 100)];
         assert_eq!(owner(&[&children[..], &[(42, 1, 90)]].concat()), Ok(42));
         assert_eq!(owner(&children), Err(vec![52, 53]));
-        // Another process has the ID now, and has started one itself.
+        // Another process has the ID now, and has started one itself. It can be a part of
+        // Windows, such as an svchost.
         let successor = [(42, 1, 200), (54, 42, 201)];
         let processes = [&children[..], &successor].concat();
-        assert_eq!(owner(&processes), Err(vec![52, 53]));
+        for role in [Role::Program, Role::System] {
+            assert_eq!(find_owner_in(&processes, role), Err(vec![52, 53]));
+        }
         // These were started by another process, or before the socket was opened. The times
         // aren't exact.
         assert_eq!(owner(&[(50, 1, 101), (51, 42, 98)]), Err(vec![]));

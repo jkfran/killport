@@ -260,6 +260,8 @@ fn role_of_program(name: &str) -> Role {
         | "passt" | "passt.avx2" | "rootlessport" | "slirp4netns" => Role::ContainerRuntime,
         // Lima, which Colima uses, and Rancher Desktop
         "host-switch" | "limactl" => Role::ContainerRuntime,
+        // OpenShift Local. The whole network of its virtual machine is in this process.
+        "crc" => Role::ContainerRuntime,
         // The Windows Subsystem for Linux. Some versions of it run in a dllhost.
         "dllhost" | "wslhost" | "wslrelay" => Role::ContainerRuntime,
         // Parallels, VirtualBox and VMware. QEMU isn't here, because developers often want to
@@ -393,6 +395,8 @@ mod tests {
             "host-switch.exe",
             "limactl",
             ".limactl-wrapped",
+            "crc",
+            "crc.exe",
             "DllHost.exe",
             "wslhost.exe",
             "wslrelay.exe",

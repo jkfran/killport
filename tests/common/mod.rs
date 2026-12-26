@@ -89,7 +89,12 @@ pub fn sudo() -> String {
     if cfg!(target_os = "linux") {
         // sudo wouldn't find it without the folder.
         let killport = std::fs::canonicalize(env!("CARGO_BIN_EXE_killport")).unwrap();
-        format!("sudo {}", killport.display())
+        let quote = if killport.to_string_lossy().contains(' ') {
+            "'"
+        } else {
+            ""
+        };
+        format!("sudo {quote}{}{quote}", killport.display())
     } else {
         "sudo".to_string()
     }
@@ -237,6 +242,12 @@ impl Server {
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        // It gets its own console like this, which is another process.
+        #[cfg(windows)]
+        if options.behavior == "shares its socket" {
+            let flags = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
+        }
         let mut child = spawn(&mut command);
         wait_until_ready(&mut child);
         Self {

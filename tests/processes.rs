@@ -234,6 +234,8 @@ fn another_process_can_have_the_socket() {
     for stdout in [killed.as_str(), ""] {
         let output = killport(port);
         assert!(output.stderr.starts_with(&expected), "{output:?}");
+        // There is only one that it can be.
+        assert!(!output.stderr.contains(" or '"), "{output:?}");
         assert_eq!((output.code, output.stdout.as_str()), (Some(1), stdout));
         assert!(!server.is_running());
         advice = output.stderr.split('\'').nth(3).unwrap().to_string();
