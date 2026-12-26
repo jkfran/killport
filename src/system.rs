@@ -148,6 +148,10 @@ pub(crate) trait System {
     /// Adds the ports that are missing in the list of containers. Only Podman leaves some out.
     fn complete_ports(&self, containers: &mut [PublishedContainer]) -> io::Result<()>;
 
+    /// Finds out whether `signal` could be sent to a process. It's an error if it's already
+    /// clear that this would fail.
+    fn check_signal(&self, process: &Process, signal: Signal) -> io::Result<()>;
+
     /// Sends `signal` to a process. It's fine if the process is already gone.
     fn signal_process(&self, process: &Process, signal: Signal) -> io::Result<()>;
 
@@ -189,6 +193,10 @@ impl System for RealSystem {
         docker::complete_ports(containers)
     }
 
+    fn check_signal(&self, process: &Process, signal: Signal) -> io::Result<()> {
+        platform::check_signal(process, signal)
+    }
+
     fn signal_process(&self, process: &Process, signal: Signal) -> io::Result<()> {
         platform::signal(process, signal)
     }
@@ -214,16 +222,7 @@ impl System for RealSystem {
     }
 }
 
-impl Signal {
-    /// Whether this system can send the signal to a process. Windows only has a replacement
-    /// for those that are meant to end a program. Containers can get all signals.
-    // This is here because build.rs uses the file with the rest, but not this one.
-    pub fn is_supported(self) -> bool {
-        platform::is_supported(self)
-    }
-}
-
-/// The error for a signal that isn't supported.
+/// The error for a signal that this system doesn't have. Containers can still get it.
 fn not_supported(signal: Signal) -> io::Error {
     let message = format!("this system can't send {signal} to a process");
     io::Error::new(io::ErrorKind::Unsupported, message)

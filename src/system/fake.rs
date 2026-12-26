@@ -258,12 +258,17 @@ impl System for Computer {
         Ok(())
     }
 
+    fn check_signal(&self, process: &Process, _: Signal) -> Result<()> {
+        if process.name == "protected" {
+            return Err(Error::from(ErrorKind::PermissionDenied));
+        }
+        Ok(())
+    }
+
     fn signal_process(&self, process: &Process, signal: Signal) -> Result<()> {
         if self.is_process_running(process) {
+            self.check_signal(process, signal)?;
             let mut state = self.state.borrow_mut();
-            if process.name == "protected" {
-                return Err(Error::from(ErrorKind::PermissionDenied));
-            }
             state.signal(process.pid.to_string(), signal);
         }
         Ok(())

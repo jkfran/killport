@@ -38,9 +38,12 @@ pub struct KillOptions {
     /// How long to wait until everything has stopped. The default is 5 seconds, or 1 second
     /// for signals that aren't meant to end a program.
     ///
-    /// With 0, killport only sends the signal. It doesn't check whether that had an effect,
-    /// unless the method is [`Method::Graceful`].
+    /// With 0, killport only sends the signal, and doesn't check whether that had an effect.
+    /// That makes no sense for [`Method::Graceful`]: the `SIGKILL` follows immediately then.
     pub timeout: Option<Duration>,
+    /// Only find out what would happen, without sending a signal. The results are the ones that
+    /// can be expected then.
+    pub dry_run: bool,
 }
 
 /// A way to kill something.
@@ -179,7 +182,7 @@ pub(crate) fn kill<S: System>(
             Ok(Outcome::Killed | Outcome::StoppedListening)
         )
     };
-    if !options.frees_ports() || !results.iter().any(is_changed) {
+    if options.dry_run || !options.frees_ports() || !results.iter().any(is_changed) {
         return results;
     }
 
@@ -262,6 +265,10 @@ pub(crate) fn kill_listeners<S: System>(
     listeners: &[Listener],
     options: &KillOptions,
 ) -> Vec<KillResult> {
+    if options.dry_run {
+        return rehearse(system, listeners, options);
+    }
+
     // A program can use several ports, but it should only get one signal.
     let mut targets: Vec<Target> = vec![];
     for Listener { service, .. } in listeners.iter().filter(|l| l.refusal.is_none()) {
@@ -308,6 +315,38 @@ pub(crate) fn kill_listeners<S: System>(
             Some(State::Running) => Ok(Outcome::StoppedListening),
             Some(State::Gone) | None => Ok(Outcome::Killed),
         }
+    };
+    let results = listeners.iter().map(|listener| KillResult {
+        listener: listener.clone(),
+        result: result_of(listener),
+    });
+    results.collect()
+}
+
+/// Finds out what would happen to some listeners.
+fn rehearse(
+    system: &impl System,
+    listeners: &[Listener],
+    options: &KillOptions,
+) -> Vec<KillResult> {
+    let signal = match options.method {
+        Method::Signal(signal) => signal,
+        Method::Graceful => Signal::TERM,
+    };
+    let result_of = |listener: &Listener| {
+        if let Some(refusal) = listener.refusal {
+            return Err(KillError::Refused(refusal));
+        }
+        match &listener.service {
+            Service::Process(process) => system.check_signal(process, signal),
+            Service::Container(_) => Ok(()),
+            Service::Hidden { .. } => Err(ErrorKind::PermissionDenied.into()),
+        }?;
+        Ok(if options.frees_ports() {
+            Outcome::Killed
+        } else {
+            Outcome::Signaled
+        })
     };
     let results = listeners.iter().map(|listener| KillResult {
         listener: listener.clone(),
@@ -441,14 +480,14 @@ mod tests {
     fn with_signal(signal: Signal) -> KillOptions {
         KillOptions {
             method: Method::Signal(signal),
-            timeout: None,
+            ..Default::default()
         }
     }
 
     fn graceful() -> KillOptions {
         KillOptions {
             method: Method::Graceful,
-            timeout: None,
+            ..Default::default()
         }
     }
 
@@ -539,6 +578,41 @@ mod tests {
         assert!(results[0].starts_with("80 process 'protected' (PID 41): Failed"));
         assert!(results[0].contains("PermissionDenied"));
         assert_eq!(results[1..], ["3000 process 'node' (PID 42): Killed"]);
+    }
+
+    #[test]
+    fn it_can_be_rehearsed() {
+        let without_waiting = KillOptions {
+            timeout: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        for (mut options, expected) in [
+            (KillOptions::default(), "Killed"),
+            (graceful(), "Killed"),
+            (with_signal(Signal::HUP), "Signaled"),
+            (without_waiting, "Signaled"),
+        ] {
+            let computer = Computer::new(|now| {
+                now.start(1, "systemd", [tcp(22)]);
+                now.start(41, "protected", [tcp(80)]);
+                now.start(42, "node", [tcp(3000), tcp(3001)]);
+                now.publish("db", [tcp(5432)]);
+            });
+            options.dry_run = true;
+            let results = kill_all(&computer, Mode::Auto, &options);
+            assert_eq!(results[0], "22 process 'systemd' (PID 1): Refused(System)");
+            assert!(results[1].starts_with("80 process 'protected' (PID 41): Failed"));
+            assert_eq!(
+                results[2..],
+                [
+                    format!("3000 process 'node' (PID 42): {expected}"),
+                    format!("3001 process 'node' (PID 42): {expected}"),
+                    format!("5432 container 'db': {expected}"),
+                ]
+            );
+            assert_eq!(computer.signals(), [""; 0]);
+            assert_eq!(computer.clock(), 0);
+        }
     }
 
     #[test]

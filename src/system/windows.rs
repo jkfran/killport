@@ -31,6 +31,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetProcessTimes, IsProcessCritical, OpenProcess, OpenThreadToken,
     PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -55,6 +56,7 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         return Ok(vec![]);
     }
 
+    let now = now();
     let mut names = list_processes()?;
     let mut processes = HashMap::new();
     let mut sockets = vec![];
@@ -67,7 +69,7 @@ pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket
         let socket = Socket {
             port: entry.port,
             protocol: entry.protocol,
-            owner: match process.filter(|process| entry.can_belong_to(process)) {
+            owner: match process.filter(|process| entry.can_belong_to(process, now)) {
                 Some(process) => Owner::Process(process),
                 // The process has ended, but the socket is still there. That's normal for a
                 // moment, or if a program that it started has got the socket, too.
@@ -99,10 +101,25 @@ struct Entry {
 
 impl Entry {
     /// Whether the process with this ID can be the one that opened the socket. It can't if it
-    /// was started later. The clock isn't exact, and Windows doesn't tell all times.
-    fn can_belong_to(&self, process: &Process) -> bool {
-        process.role == Role::System || self.opened == 0 || process.started <= self.opened + SECOND
+    /// was started later.
+    fn can_belong_to(&self, process: &Process, now: u64) -> bool {
+        // Windows doesn't tell all times, and they mean nothing if the clock was set back since
+        // then. That's normal after the start of a computer that also has Linux.
+        let is_known = self.opened != 0 && process.started <= now + SECOND;
+        process.role == Role::System || !is_known || process.started <= self.opened + SECOND
     }
+}
+
+/// Returns the current time.
+fn now() -> u64 {
+    let mut time = FILETIME::default();
+    // SAFETY: the pointer is valid.
+    unsafe { GetSystemTimeAsFileTime(&mut time) };
+    to_number(time)
+}
+
+fn to_number(time: FILETIME) -> u64 {
+    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
 }
 
 /// Lists all sockets that listen, with the IDs of the processes that they belong to.
@@ -399,7 +416,7 @@ fn start_time(process: &Handle) -> u64 {
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: the handle is valid.
     unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) };
-    u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime)
+    to_number(created)
 }
 
 /// Whether the handle belongs to `process`, and not to another one that got the same ID
@@ -425,19 +442,24 @@ pub(super) fn is_running(process: &Process) -> bool {
     }
 }
 
-/// Whether there is a replacement for the signal. Windows has no signals, but it can end a
-/// process.
-pub(super) fn is_supported(signal: Signal) -> bool {
-    signal.ends_program()
+/// Finds out whether `signal` could be sent to a process.
+pub(super) fn check_signal(process: &Process, signal: Signal) -> Result<()> {
+    end(process, signal, true)
 }
 
-/// Ends a process. It's fine if the process is already gone.
+/// Ends a process, because Windows has no signals. It's fine if the process is already gone.
 pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
-    if !is_supported(signal) {
+    end(process, signal, false)
+}
+
+fn end(process: &Process, signal: Signal, is_dry_run: bool) -> Result<()> {
+    if !signal.ends_program() {
         return Err(not_supported(signal));
     }
 
-    info!("Ending '{}' (PID {})", process.name, process.pid);
+    if !is_dry_run {
+        info!("Ending '{}' (PID {})", process.name, process.pid);
+    }
     let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
     let result = Handle::open_process(process.pid, access).and_then(|handle| {
         if !is_handle_of(&handle, process) {
@@ -446,6 +468,9 @@ pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
         // That was already checked, but it's too important to rely on it.
         if is_critical(&handle) {
             return Err(Error::other("Windows would crash without it"));
+        }
+        if is_dry_run {
+            return Ok(());
         }
         // SAFETY: the handle is valid.
         if unsafe { TerminateProcess(handle.0, EXIT_CODE) } != FALSE {
@@ -530,6 +555,8 @@ mod tests {
         assert_eq!(process.name.to_lowercase(), "ping.exe");
         assert_ne!(process.started, 0);
         assert_eq!(process.role, Role::Program);
+        check_signal(&process, Signal::TERM).unwrap();
+        sleep(Duration::from_millis(200));
         assert!(is_running(&process));
 
         signal(&process, Signal::TERM).unwrap();
@@ -572,6 +599,8 @@ mod tests {
         let (mut child, process) = start();
         let error = signal(&process, Signal::HUP).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(check_signal(&process, Signal::HUP).is_err());
+        check_signal(&process, Signal::TERM).unwrap();
         assert!(is_running(&process));
         child.kill().unwrap();
         child.wait().unwrap();
@@ -605,6 +634,8 @@ mod tests {
         let handle = Handle::open_process(pid, PROCESS_TERMINATE);
         let error = handle.err().unwrap();
         let process = describe(pid, name);
+        let same_error = check_signal(&process, Signal::KILL).unwrap_err();
+        assert_eq!(same_error.to_string(), error.to_string());
         // It depends on the user whether it helps to try again as Administrator.
         if DebugPrivilege::turn_on().is_some() {
             assert!(error.to_string().ends_with("not even for Administrators"));
@@ -637,12 +668,15 @@ mod tests {
         let names = list_processes().unwrap();
         let this = describe(entry.pid, names[&entry.pid].clone());
         assert_eq!(this.pid, std::process::id());
-        assert!(entry.can_belong_to(&this), "{entry:?} {this:?}");
+        let now = now();
+        assert!(entry.can_belong_to(&this, now), "{entry:?} {this:?}");
 
         // Another process had this ID, and opened the socket a while ago.
         let opened = this.started - 5 * SECOND;
         let former = Entry { opened, ..*entry };
-        assert!(!former.can_belong_to(&this));
+        assert!(!former.can_belong_to(&this, now));
+        // It can be the same one if the clock was set back since it was started.
+        assert!(former.can_belong_to(&this, opened + SECOND));
 
         // Windows doesn't tell all times, and this ID always belongs to the same process.
         assert!(
@@ -650,7 +684,7 @@ mod tests {
                 opened: 0,
                 ..*entry
             }
-            .can_belong_to(&this)
+            .can_belong_to(&this, now)
         );
         let system = describe(SYSTEM_PID, names[&SYSTEM_PID].clone());
         assert!(
@@ -658,7 +692,7 @@ mod tests {
                 opened: 1,
                 ..*entry
             }
-            .can_belong_to(&system)
+            .can_belong_to(&system, now)
         );
     }
 

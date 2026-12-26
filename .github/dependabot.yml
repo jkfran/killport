@@ -1,3 +1,5 @@
+# A new version has to be a week old, so that there was time to notice it if it's malicious.
+# Security updates don't wait.
 version: 2
 updates:
   # Rust dependencies: one grouped PR per week for minor/patch bumps,
@@ -10,6 +12,8 @@ updates:
       day: monday
       time: "06:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     groups:
       cargo-minor-patch:
@@ -30,6 +34,8 @@ updates:
       day: monday
       time: "06:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns:

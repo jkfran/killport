@@ -45,7 +45,7 @@ cargo install killport
 ### Shell script
 
 ```sh
-curl -sL https://bit.ly/killport | sh
+curl -fsSL https://raw.githubusercontent.com/jkfran/killport/main/install.sh | sh
 ```
 
 Add `$HOME/.local/bin` to your `PATH` if it's not already there.
@@ -125,7 +125,7 @@ killport --no-fail 8080
 | `-m, --mode <MODE>` | Look for processes (`process`), containers (`container`), or both (`auto`, the default) |
 | `-s, --signal <SIGNAL>` | The [signal](SIGNALS.md) to send, such as `SIGTERM`, `TERM` or `15` (default: `SIGKILL`) |
 | `--graceful` | Send a `SIGTERM` first, and a `SIGKILL` to what is still running after the timeout |
-| `--timeout <SECONDS>` | How long to wait until everything has stopped, or `0` to not check it (default: 5) |
+| `--timeout <SECONDS>` | How long to wait until everything has stopped, or `0` to not check it (default: 5, or 1 for [signals](SIGNALS.md#what-killport-expects) such as `SIGHUP`) |
 | `--dry-run` | Show what would be killed, without killing it |
 | `--no-fail` | Don't treat it as a failure if nothing uses a port |
 | `--json` | Print the results as [JSON](#json) |
@@ -183,6 +183,8 @@ With `--json`, killport prints an array with an object for everything it has fou
 | `stopped_listening` | It has closed the port, but is still running, as far as killport can see |
 | `failed` | It still uses the port, and `error` says why |
 
+Later versions can add more fields and statuses.
+
 There is no JSON if killport can't even look at the ports, for example because an option is wrong. The exit code is `1` then, and the message goes to stderr.
 
 ### How it works
@@ -197,17 +199,22 @@ It refuses to kill some things, and tells you what to do instead:
 
 - **Processes of other users.** You need `sudo` for those, or an Administrator on Windows.
 - **systemd, launchd, and parts of Windows.** They can listen on a port for a service that only starts when it's needed. Killing them can end your session or restart the computer.
-- **What containers and virtual machines depend on**, such as Docker Desktop. Use `--mode process` to kill it anyway.
+- **What containers depend on**, such as Docker Desktop, or the virtual machine of Colima. Use `--mode process` to kill it anyway.
 - **Containers that share a network**, like those of a Podman pod. It's impossible to tell which one uses the port. Stop the pod instead.
 
 ### Container runtimes
 
 killport uses the same Docker as the `docker` command: the socket that `DOCKER_HOST` or the current Docker context points to. That covers Docker Desktop, OrbStack and Colima. Docker on other computers is ignored, and so is every other `tcp://` or `ssh://` address.
 
-For Podman on Linux, start its Docker-compatible API and point `DOCKER_HOST` to it:
+For Podman on Linux, start its Docker-compatible API:
 
 ```sh
 systemctl --user enable --now podman.socket
+```
+
+If Docker is running as well, killport uses that one, unless you point `DOCKER_HOST` to Podman:
+
+```sh
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 ```
 
@@ -215,7 +222,7 @@ export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
 
 killport also works in a container, such as a CI job or a dev container:
 
-- It frees the ports of this container. If it can use the Docker of the host, it leaves the containers of the host alone, unless you use `--mode container`.
+- It frees the ports of this container. If it can use the Docker of the host, it ignores the containers of the host, unless you use `--mode container`. It tells you if one of them has the same port.
 - The main process of the container can't be killed from inside. Stop the container instead.
 - Root can only see which ports the processes of other users have if the container was started with `--cap-add SYS_PTRACE`.
 

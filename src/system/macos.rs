@@ -8,14 +8,16 @@ use libproc::libproc::file_info::{ListFDs, ProcFDInfo, ProcFDType, pidfdinfo};
 use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind, TcpSIState};
 use libproc::libproc::proc_pid::{listpidinfo, pidinfo};
 use libproc::processes::{ProcFilter, pids_by_type};
+use log::warn;
 use nix::libc::{CTL_KERN, KERN_PROCARGS2, SZOMB, c_int, sysctl, sysctlnametomib};
 use nix::unistd::Uid;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char};
-use std::io::Result;
+use std::io::{Error, ErrorKind, Result};
 use std::ptr::null_mut;
+use std::sync::Once;
 
-pub(super) use super::unix::{is_supported, signal};
+pub(super) use super::unix::{check_signal, signal};
 
 /// Finds the sockets that listen on the wanted ports.
 pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket>> {
@@ -49,7 +51,7 @@ pub(super) fn can_see_all_processes() -> bool {
 /// Lists the sockets that listen on the wanted ports, no matter who they belong to.
 ///
 /// The IDs are the same as in libproc, which only shows the sockets of the user's own
-/// processes. Nothing is listed if the system refuses to.
+/// processes. That's enough to go on if a sandbox doesn't allow to list them.
 fn list_sockets(is_wanted: &dyn Fn(u16) -> bool) -> HashMap<u64, SystemSocket> {
     let mut sockets = HashMap::new();
     for (name, protocol) in [
@@ -57,7 +59,11 @@ fn list_sockets(is_wanted: &dyn Fn(u16) -> bool) -> HashMap<u64, SystemSocket> {
         (c"net.inet.udp.pcblist64", Protocol::Udp),
     ] {
         let list = find_sysctl(name).and_then(|numbers| read_sysctl(&numbers));
-        let list = list.unwrap_or_default();
+        let list = list.unwrap_or_else(|e| {
+            static REPORTED: Once = Once::new();
+            REPORTED.call_once(|| warn!("The ports of other users were not checked: {e}"));
+            vec![]
+        });
         let mut rest = list.as_slice();
         while let Some(size @ 1..) = read(rest, 0).map(u32::from_ne_bytes) {
             let Some((entry, others)) = rest.split_at_checked(size as usize) else {
@@ -109,19 +115,22 @@ fn read<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
 }
 
 /// Returns the numbers that stand for the name of a system setting.
-fn find_sysctl(name: &CStr) -> Option<Vec<c_int>> {
+fn find_sysctl(name: &CStr) -> Result<Vec<c_int>> {
     let mut numbers = [0; 8];
     let mut count = numbers.len();
     // SAFETY: `count` is the size of the array, and gets the number of elements in use.
     let result = unsafe { sysctlnametomib(name.as_ptr(), numbers.as_mut_ptr(), &mut count) };
-    (result == 0).then(|| numbers[..count].to_vec())
+    if result != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(numbers[..count].to_vec())
 }
 
-/// Reads a setting of the system, or returns `None` if that isn't possible.
-fn read_sysctl(numbers: &[c_int]) -> Option<Vec<u8>> {
+/// Reads a setting of the system.
+fn read_sysctl(numbers: &[c_int]) -> Result<Vec<u8>> {
     // sysctl reads the first one without checking whether it's there.
     if numbers.is_empty() {
-        return None;
+        return Err(ErrorKind::InvalidInput.into());
     }
     let read_into = |buffer: *mut u8, size: &mut usize| {
         // SAFETY: sysctl only writes to the buffer if there is one, and at most `size`
@@ -136,7 +145,11 @@ fn read_sysctl(numbers: &[c_int]) -> Option<Vec<u8>> {
                 0,
             )
         };
-        (result == 0).then_some(())
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
     };
 
     // Without a buffer, it returns the size.
@@ -147,7 +160,7 @@ fn read_sysctl(numbers: &[c_int]) -> Option<Vec<u8>> {
     size = buffer.len();
     read_into(buffer.as_mut_ptr(), &mut size)?;
     buffer.truncate(size);
-    Some(buffer)
+    Ok(buffer)
 }
 
 /// Lists the files that a process has open. Sockets count as files, too.
@@ -231,14 +244,21 @@ pub(super) fn find_process(pid: u32) -> Option<Process> {
 
 /// Returns the command that a process was started with.
 pub(crate) fn command_line(pid: u32) -> Option<String> {
-    // This is the number of arguments, the path of the program, some zeros, and then the
-    // arguments and the environment. Each one ends with a zero.
-    let list = read_sysctl(&[CTL_KERN, KERN_PROCARGS2, pid as c_int])?;
-    let count = c_int::from_ne_bytes(read(&list, 0)?);
-    let mut rest = list[size_of::<c_int>()..].split(|byte| *byte == 0);
-    let _path = rest.next();
-    let arguments: Vec<_> = rest
-        .skip_while(|text| text.is_empty())
+    let list = read_sysctl(&[CTL_KERN, KERN_PROCARGS2, pid as c_int]).ok()?;
+    parse_arguments(&list)
+}
+
+/// Reads the number of arguments, the path of the program, and then the arguments. Each text ends
+/// with a zero.
+fn parse_arguments(list: &[u8]) -> Option<String> {
+    let count = c_int::from_ne_bytes(read(list, 0)?);
+    let texts = &list[size_of::<c_int>()..];
+    let path = texts.iter().position(|byte| *byte == 0)?;
+    // The arguments are aligned for pointers. It would be wrong to look for the first one that
+    // isn't empty: the environment comes after them, and it can contain passwords.
+    let arguments = texts.get((path + 1).next_multiple_of(size_of::<usize>())..)?;
+    let arguments = arguments.split(|byte| *byte == 0);
+    let arguments: Vec<_> = arguments
         .take(count.try_into().ok()?)
         .map(String::from_utf8_lossy)
         .collect();
@@ -325,9 +345,34 @@ mod tests {
                 let _ = parse_socket(&vec![0xFF; size], protocol);
             }
         }
-        assert_eq!(find_sysctl(c"net.no.such.setting"), None);
-        assert_eq!(read_sysctl(&[]), None);
-        assert_eq!(read_sysctl(&[-1, -1]), None);
+        assert!(find_sysctl(c"net.no.such.setting").is_err());
+        assert!(read_sysctl(&[]).is_err());
+        assert!(read_sysctl(&[-1, -1]).is_err());
         assert_eq!(command_line(u32::MAX), None);
+        for list in [
+            &b""[..],
+            b"\x01\0\0\0",
+            b"\x01\0\0\0/bin/app",
+            b"\x01\0\0\0/bin/app\0",
+        ] {
+            assert_eq!(parse_arguments(list), None);
+        }
+    }
+
+    #[test]
+    fn the_environment_stays_private() {
+        // The arguments start at a multiple of 8, and the first one can be empty.
+        let parse = |rest: &[u8]| parse_arguments(&[&2_i32.to_ne_bytes(), rest].concat());
+        let expected = Some("app -x".to_string());
+        assert_eq!(parse(b"/bin/a\0\0app\0-x\0SECRET=1\0"), expected);
+        assert_eq!(parse(b"/bin/ap\0app\0-x\0SECRET=1\0"), expected);
+        assert_eq!(
+            parse(b"/bin/app\0\0\0\0\0\0\0\0app\0-x\0SECRET=1\0"),
+            expected
+        );
+        assert_eq!(
+            parse(b"/bin/a\0\0\0-x\0SECRET=1\0"),
+            Some(" -x".to_string())
+        );
     }
 }

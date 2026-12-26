@@ -2,12 +2,16 @@
 
 mod common;
 
+#[cfg(target_os = "macos")]
+use common::output_of;
 use common::{
     OTHER_ADDRESS, Server, ServerOptions, free_port, free_ports, has_ipv6, killport, open,
 };
 use serde_json::{Value, json};
+use std::io::PipeWriter;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
+use std::process::Command;
 
 // ─── Finding and killing ─────────────────────────────────────────────────────
 
@@ -258,14 +262,18 @@ fn signals_can_be_chosen() {
     }
 }
 
-#[test]
-fn not_every_system_has_every_signal() {
-    // Windows can only end a program.
-    let missing = match std::env::consts::OS {
+/// Returns a signal that this system can't send. Windows can only end a program.
+fn missing_signal() -> &'static str {
+    match std::env::consts::OS {
         "windows" => "SIGHUP",
         "macos" => "SIGPWR",
         _ => "SIGINFO",
-    };
+    }
+}
+
+#[test]
+fn not_every_system_has_every_signal() {
+    let missing = missing_signal();
     let port = free_port();
     let mut server = Server::start([port]);
     let expected = format!(
@@ -300,14 +308,18 @@ fn graceful_ends_what_ignores_the_signal() {
 
     let expected = format!(
         "Port {port}: Failed to kill {service}: it's still running 0.5 seconds after it got a \
-         SIGTERM. Use --timeout to wait longer, or --graceful to kill it then\n"
+         SIGTERM. Use --graceful to kill it then, or --timeout to wait longer\n"
     );
     killport(format!("{port} --signal SIGTERM --timeout 0.5")).assert(1, "", &expected);
     assert!(server.is_running());
 
-    let expected = format!("Sent SIGTERM to {service} listening on port {port}\n");
-    killport(format!("{port} --signal SIGTERM --timeout 0")).assert(0, &expected, "");
-    assert!(server.is_running());
+    // Without waiting for it, killport doesn't know whether that worked.
+    for (option, result) in [("--dry-run", "Would send"), ("", "Sent")] {
+        let expected = format!("{result} SIGTERM to {service} listening on port {port}\n");
+        let output = killport(format!("{port} --signal SIGTERM --timeout 0 {option}"));
+        output.assert(0, &expected, "");
+        assert!(server.is_running());
+    }
 
     let expected = format!("Successfully killed {service} listening on port {port}\n");
     killport(format!("{port} --graceful --timeout 0.5")).assert(0, &expected, "");
@@ -412,10 +424,38 @@ fn virtual_machines_are_protected() {
     killport(format!("{port} --mode process")).assert(0, &expected, "");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sandbox_can_hide_the_ports_of_others() {
+    let in_sandbox = |program: &str| {
+        let profile = "(version 1) (allow default) (deny sysctl-read \
+                       (sysctl-name \"net.inet.tcp.pcblist64\" \"net.inet.udp.pcblist64\"))";
+        let mut command = Command::new("sandbox-exec");
+        command.args(["-p", profile, program]);
+        command
+    };
+    let check = in_sandbox("true").output();
+    if !check.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipping: the tests already run in a sandbox");
+        return;
+    }
+    let port = free_port();
+    let server = Server::start([port]);
+    let mut command = in_sandbox(env!("CARGO_BIN_EXE_killport"));
+    let output = output_of(command.arg(port.to_string()));
+    let expected = format!(
+        "Successfully killed {} listening on port {port}\n",
+        server.service()
+    );
+    let warning =
+        "The ports of other users were not checked: Operation not permitted (os error 1)\n";
+    output.assert(0, &expected, warning);
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_itself_is_protected() {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Instant;
 
     // This uses the web server that is a part of Windows. IIS works the same way.
@@ -492,7 +532,7 @@ fn json_has_the_errors() {
     let (code, value, stderr) = json_of(format!("{port} --signal TERM --timeout 0.1"));
     let error = format!(
         "Failed to kill {}: it's still running 0.1 seconds after it got a SIGTERM. \
-         Use --timeout to wait longer, or --graceful to kill it then",
+         Use --graceful to kill it then, or --timeout to wait longer",
         server.service()
     );
     assert_eq!(value[0]["status"], "failed");
@@ -536,13 +576,68 @@ fn messages_can_be_hidden() {
     assert_eq!(output.stdout, expected);
 }
 
+/// Returns a pipe that nobody reads from anymore. The one to a program like `head` can get
+/// like that at any time.
+fn closed_pipe() -> PipeWriter {
+    let (_, writer) = open(|| std::io::pipe().unwrap());
+    writer
+}
+
+#[test]
+fn nobody_has_to_read_the_results() {
+    let port = free_port();
+    let run = |option: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
+        command
+            .arg(port.to_string())
+            .args(option.split_whitespace());
+        let output = command.stdout(closed_pipe()).output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    for option in ["--list", "--list --json", "--dry-run", "", "--help"] {
+        let _server = Server::start([port]);
+        assert_eq!(run(option), (Some(0), String::new()), "{option}");
+    }
+
+    // The first message can't be shown, but the error can.
+    let server = Server::start([port]);
+    let unused = free_port();
+    let signal = missing_signal();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
+    command.args([&unused.to_string(), &port.to_string(), "--signal", signal]);
+    let output = command.stdout(closed_pipe()).output().unwrap();
+    let expected = format!(
+        "Port {port}: Failed to kill {}: this system can't send {signal} to a process\n",
+        server.service()
+    );
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn nobody_has_to_read_the_messages() {
+    let port = free_ports(5);
+    let ports = [port, port + 1, port + 2, port + 3, port + 4];
+    let mut servers = ports.map(|port| Server::start([port]));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
+    command.args(ports.map(|port| port.to_string())).arg("-vvv");
+    let output = command.stderr(closed_pipe()).output().unwrap();
+    // None of them may be left because of that.
+    assert!(!servers.iter_mut().any(Server::is_running));
+    let lines = String::from_utf8(output.stdout).unwrap().lines().count();
+    assert_eq!((output.status.code(), lines), (Some(0), 5));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn printing_can_fail() {
     let port = free_port();
     for option in ["--json", "--list", "--no-fail"] {
         let _server = Server::start([port]);
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_killport"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
         command.args([&port.to_string(), option]);
         // This behaves like a disk that is full.
         command.stdout(std::fs::File::create("/dev/full").unwrap());
@@ -567,6 +662,7 @@ fn mistakes_are_not_the_same_as_nothing_found() {
         "--no-fail abc",
         "80 --signal NOPE",
         "80 --signal 10",
+        "80 --graceful --timeout 0",
         "80 --unknown-option",
     ] {
         // If one of these is accepted by mistake, it shouldn't kill anything.

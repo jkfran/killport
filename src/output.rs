@@ -56,47 +56,20 @@ impl Entry {
         }
     }
 
-    /// Something that would get a signal if this wasn't a dry run. Without a signal, it would
-    /// be killed gracefully.
-    pub fn planned(listener: Listener, signal: Option<Signal>) -> Self {
-        let is_process = matches!(listener.service, Service::Process(_));
-        let result = match (listener.refusal, signal) {
-            (Some(refusal), _) => Err(KillError::Refused(refusal)),
-            (None, Some(signal)) if is_process && !signal.is_supported() => {
-                Err(KillError::Failed {
-                    kind: ErrorKind::Unsupported,
-                    message: format!("this system can't send {signal} to a process"),
-                })
-            }
-            (None, Some(signal)) if !signal.ends_program() => Ok(Status::WouldSignal),
-            (None, _) => Ok(Status::WouldKill),
-        };
-        Self::with_result(listener, result)
-    }
-
-    /// Something that killport has tried to kill.
-    pub fn done(
-        KillResult {
-            listener, result, ..
-        }: KillResult,
-    ) -> Self {
-        let result = result.map(|outcome| match outcome {
-            Outcome::StoppedListening => Status::StoppedListening,
-            Outcome::Signaled => Status::Signaled,
-            _ => Status::Killed,
-        });
-        Self::with_result(listener, result)
-    }
-
-    fn with_result(listener: Listener, result: Result<Status, KillError>) -> Self {
-        let mut entry = Self::listed(listener);
-        match result {
-            Ok(status) => entry.status = status,
+    /// Something that killport has tried to kill, or would try to kill if this wasn't a dry run.
+    pub fn with_result(result: KillResult, is_dry_run: bool) -> Self {
+        let mut entry = Self::listed(result.listener);
+        entry.status = match result.result {
+            Ok(Outcome::Signaled) if is_dry_run => Status::WouldSignal,
+            Ok(_) if is_dry_run => Status::WouldKill,
+            Ok(Outcome::Signaled) => Status::Signaled,
+            Ok(Outcome::StoppedListening) => Status::StoppedListening,
+            Ok(_) => Status::Killed,
             Err(e) => {
-                entry.status = Status::Failed;
                 entry.error = Some(explain(&entry.service, entry.pid, &e));
+                Status::Failed
             }
-        }
+        };
         entry
     }
 
@@ -178,12 +151,13 @@ fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
             add_hint(*kind, &format!("Failed to kill {service}: {message}"))
         }
         KillError::StillRunning { signal, .. } => {
-            let hint = if *signal == Signal::KILL {
+            // Waiting rarely helps if it ignores the signal, or if Docker has restarted it.
+            let graceful = if *signal == Signal::KILL {
                 ""
             } else {
-                ", or --graceful to kill it then"
+                "--graceful to kill it then, or "
             };
-            format!("Failed to kill {service}: {error}. Use --timeout to wait longer{hint}")
+            format!("Failed to kill {service}: {error}. Use {graceful}--timeout to wait longer")
         }
         KillError::InUseAgain => {
             format!("In use by {service} now. Try again, or stop what starts it whenever it ends")
@@ -239,6 +213,8 @@ fn not_found(ports: PortRange, mode: Mode) -> String {
 
 /// Prints one line for each entry, in the order in which the user has asked for the ports.
 /// `signal` is the one that they got, unless they were killed gracefully.
+///
+/// The errors go to stderr. They are shown even if nobody can read the rest.
 pub fn print_text(
     entries: &[Entry],
     ports: &[PortRange],
@@ -246,6 +222,12 @@ pub fn print_text(
     signal: Signal,
 ) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
+    let mut printed = Ok(());
+    let mut print = |line: &str| {
+        if printed.is_ok() {
+            printed = writeln!(stdout, "{}", printable(line));
+        }
+    };
     for (i, range) in ports.iter().enumerate() {
         let is_done = |port| ports[..i].iter().any(|earlier| earlier.contains(port));
         for entry in entries
@@ -255,14 +237,14 @@ pub fn print_text(
             if entry.is_failed() {
                 error!("{}", entry.describe(signal));
             } else {
-                writeln!(stdout, "{}", printable(&entry.describe(signal)))?;
+                print(&entry.describe(signal));
             }
         }
         if !is_used(*range, entries) && !ports[..i].contains(range) {
-            writeln!(stdout, "{}", not_found(*range, mode))?;
+            print(&not_found(*range, mode));
         }
     }
-    Ok(())
+    printed
 }
 
 /// Prints a table with all entries.
@@ -377,7 +359,7 @@ mod tests {
         assert_eq!(
             still_running(Signal::TERM),
             "Failed to kill process 'node' (PID 42): it's still running 1.5 seconds after it \
-             got a SIGTERM. Use --timeout to wait longer, or --graceful to kill it then"
+             got a SIGTERM. Use --graceful to kill it then, or --timeout to wait longer"
         );
         assert_eq!(
             still_running(Signal::KILL),

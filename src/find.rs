@@ -4,7 +4,7 @@ use crate::system::{
     Container, Owner, Process, Protocol, PublishedContainer, Role, Socket, System,
 };
 use crate::{Mode, PortRange};
-use log::{debug, info, warn};
+use log::{debug, warn};
 use std::fmt;
 use std::io::{ErrorKind, Result};
 
@@ -108,6 +108,8 @@ pub(crate) struct Search<'a, S> {
     /// Whether there is a container runtime that can't be used. It can take a few seconds to
     /// find that out, so it only gets one chance.
     pub is_runtime_broken: bool,
+    /// Whether the user already knows which containers are ignored.
+    has_reported: bool,
 }
 
 impl<'a, S: System> Search<'a, S> {
@@ -117,6 +119,7 @@ impl<'a, S: System> Search<'a, S> {
             ports,
             mode,
             is_runtime_broken: false,
+            has_reported: false,
         }
     }
 
@@ -156,10 +159,14 @@ impl<'a, S: System> Search<'a, S> {
         }
     }
 
-    fn list_containers(&self, sockets: &[Socket]) -> Result<Vec<PublishedContainer>> {
+    fn list_containers(&mut self, sockets: &[Socket]) -> Result<Vec<PublishedContainer>> {
         let mut containers = self.system.list_containers()?;
         if self.mode == Mode::Auto {
-            containers.retain(|published| !self.is_ignored(published));
+            // If killport runs in a container, for example in a CI job, these can belong to
+            // anyone who uses the host.
+            let ignored = containers.extract_if(.., |published| published.is_elsewhere);
+            let ignored: Vec<_> = ignored.collect();
+            self.report(&ignored);
         }
         if !containers.is_empty() && self.is_doubtful(&containers, sockets) {
             self.system.complete_ports(&mut containers)?;
@@ -182,16 +189,29 @@ impl<'a, S: System> Search<'a, S> {
         self.mode == Mode::Container || sockets.iter().any(is_unclear)
     }
 
-    /// Whether a container only uses ports of another computer. If killport runs in a
-    /// container, for example in a CI job, those can belong to anyone who uses the host.
-    fn is_ignored(&self, published: &PublishedContainer) -> bool {
-        if published.is_elsewhere && published.ports.iter().any(|p| self.is_wanted(p.port)) {
-            info!(
-                "Container '{}' uses the port on the host, but not in this container",
-                published.container.name
+    /// Tells the user that containers are ignored, if they use one of the wanted ports.
+    fn report(&mut self, ignored: &[PublishedContainer]) {
+        let is_relevant = |published: &&PublishedContainer| {
+            let mut ports = published.ports.iter();
+            ports.any(|port| self.is_wanted(port.port))
+        };
+        let names: Vec<_> = ignored
+            .iter()
+            .filter(is_relevant)
+            .map(|published| format!("'{}'", published.container.name))
+            .collect();
+        let (containers, they, them) = match names.len() {
+            0 => return,
+            1 => ("container", "it uses", "it"),
+            _ => ("containers", "they use", "them"),
+        };
+        if !std::mem::replace(&mut self.has_reported, true) {
+            warn!(
+                "Ignoring {containers} {}, because {they} the ports of the host, not those of \
+                 this container. The mode 'container' includes {them}",
+                names.join(", ")
             );
         }
-        published.is_elsewhere
     }
 
     fn is_wanted(&self, port: u16) -> bool {
@@ -237,13 +257,13 @@ impl<'a, S: System> Search<'a, S> {
             }
         }
 
-        listeners.sort_by_key(|listener| {
-            let order = match &listener.service {
-                Service::Container(_) => 0,
-                Service::Process(process) => process.pid,
-                Service::Hidden { .. } => u32::MAX,
+        listeners.sort_by_cached_key(|listener| {
+            let (order, user) = match &listener.service {
+                Service::Container(_) => (0, None),
+                Service::Process(process) => (process.pid, None),
+                Service::Hidden { user } => (u32::MAX, user.clone()),
             };
-            (listener.port, order)
+            (listener.port, order, user)
         });
         Found {
             listeners,
@@ -584,6 +604,18 @@ mod tests {
         assert_eq!(find(&computer, Mode::Auto), [expected]);
         assert_eq!(find(&computer, Mode::Process), [expected]);
         assert_eq!(find(&computer, Mode::Container), [""; 0]);
+
+        // The system can list them in any order.
+        for users in [["mail", "web"], ["web", "mail"]] {
+            let computer = Computer::new(|now| {
+                for user in users {
+                    now.hide(user, tcp(80));
+                }
+            });
+            let expected = ["mail", "web"]
+                .map(|user| format!("80/tcp: a process of user '{user}' (NoPermission)"));
+            assert_eq!(find(&computer, Mode::Auto), expected);
+        }
 
         // Windows shows them, but that doesn't mean that the user can end them.
         let computer = Computer::new(|now| {

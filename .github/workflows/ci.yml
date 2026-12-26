@@ -52,8 +52,8 @@ jobs:
           key: clippy-${{ matrix.os }}
       - run: cargo clippy --all-targets -- -D warnings
       # Libraries can leave out parts of killport.
-      - run: cargo clippy --lib --no-default-features -- -D warnings
-      - run: cargo clippy --lib --no-default-features --features containers -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features containers -- -D warnings
       - run: cargo clippy --all-targets --no-default-features --features cli -- -D warnings
 
   # ──────────────────────────────────────────────
@@ -63,6 +63,8 @@ jobs:
     name: Test (${{ matrix.os }}, rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    # A bug in nightly Rust is good to know, but it shouldn't block a release.
+    continue-on-error: ${{ matrix.rust == 'nightly' }}
     strategy:
       fail-fast: false
       matrix:
@@ -131,6 +133,8 @@ jobs:
           cargo test --test containers -- --ignored --show-output
       - name: Run them with Podman
         run: |
+          # Without Docker, killport has to find Podman by itself.
+          sudo systemctl stop docker.socket docker.service
           systemctl --user start podman.socket
           export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
           docker version
@@ -153,7 +157,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: coverage
-      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov
       - name: Run all tests
@@ -162,6 +166,7 @@ jobs:
           cargo llvm-cov --no-report
           cargo llvm-cov --no-report --test containers --test permissions -- --ignored
       - name: Show the result
+        shell: bash # unlike the default, this one stops if a part of a pipeline fails
         run: |
           cargo llvm-cov report | tee coverage.txt
           {
@@ -179,7 +184,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-audit
       - run: cargo audit

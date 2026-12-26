@@ -5,7 +5,7 @@ use super::{Owner, Process, Protocol, Socket, not_supported};
 use crate::Signal;
 use log::info;
 use nix::errno::Errno;
-use nix::sys::signal::kill;
+use nix::sys::signal::{Signal as SystemSignal, kill};
 use nix::unistd::{Pid, Uid, User};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
@@ -78,18 +78,18 @@ impl Search {
     }
 }
 
-/// Whether this system has the signal.
-pub(super) fn is_supported(signal: Signal) -> bool {
-    number_of(signal).is_some()
-}
-
-fn number_of(signal: Signal) -> Option<nix::sys::signal::Signal> {
-    signal.name().parse().ok()
+/// Finds out whether `signal` could be sent to a process.
+pub(super) fn check_signal(process: &Process, signal: Signal) -> Result<()> {
+    send(process, signal, true)
 }
 
 /// Sends `signal` to a process. It's fine if the process is already gone.
 pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
-    let Some(number) = number_of(signal) else {
+    send(process, signal, false)
+}
+
+fn send(process: &Process, signal: Signal, is_dry_run: bool) -> Result<()> {
+    let Ok(system_signal) = signal.name().parse::<SystemSignal>() else {
         return Err(not_supported(signal));
     };
     // Zero and negative numbers would stand for groups of processes.
@@ -103,14 +103,17 @@ pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
             "it's the main process of a container, so it can only be killed from outside",
         ));
     }
-
     // Its process ID can belong to another process by now.
     if !is_running(process) {
         return Ok(());
     }
 
-    info!("Sending {signal} to '{}' (PID {pid})", process.name);
-    match kill(Pid::from_raw(pid), number) {
+    // Without a signal, the system only checks the permission.
+    let system_signal = (!is_dry_run).then_some(system_signal);
+    if system_signal.is_some() {
+        info!("Sending {signal} to '{}' (PID {pid})", process.name);
+    }
+    match kill(Pid::from_raw(pid), system_signal) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -147,6 +150,8 @@ mod tests {
     fn signals_reach_the_process() {
         let (mut child, process) = start();
         assert_eq!(process.pid, child.id());
+        check_signal(&process, Signal::KILL).unwrap();
+        sleep(Duration::from_millis(200));
         assert!(is_running(&process));
 
         signal(&process, Signal::KILL).unwrap();
@@ -183,6 +188,7 @@ mod tests {
         for pid in [0, u32::MAX, 1 << 31] {
             let error = signal(&made_up(pid), harmless).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(check_signal(&made_up(pid), harmless).is_err());
         }
     }
 
@@ -193,9 +199,11 @@ mod tests {
             started: u64::MAX,
             ..made_up(1)
         };
-        let error = signal(&main, Signal::KILL).unwrap_err();
+        let error = check_signal(&main, Signal::KILL).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(signal(&main, Signal::KILL).is_err());
         // They decide themselves what the other signals do.
+        check_signal(&main, Signal::TERM).unwrap();
         signal(&main, Signal::TERM).unwrap();
     }
 
@@ -204,13 +212,13 @@ mod tests {
         let is_macos = cfg!(target_os = "macos");
         let name = if is_macos { "SIGPWR" } else { "SIGINFO" };
         let missing: Signal = name.parse().unwrap();
-        assert!(!missing.is_supported());
+        assert!(check_signal(&made_up(1 << 30), missing).is_err());
         let error = signal(&made_up(1 << 30), missing).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!("this system can't send {name} to a process")
         );
-        assert!(Signal::HUP.is_supported());
+        check_signal(&made_up(1 << 30), Signal::HUP).unwrap();
     }
 
     #[test]

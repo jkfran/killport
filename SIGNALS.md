@@ -20,7 +20,7 @@ These signals are meant to end a program. killport waits up to 5 seconds until i
 | `SIGQUIT` | What Ctrl+\\ sends. Many programs write down their state for debugging |
 | `SIGABRT` | What a program sends itself when something is wrong |
 
-`--graceful` combines two of them: a `SIGTERM` first, and a `SIGKILL` if the program is still running after the timeout. Containers can be set up to stop with another signal than `SIGTERM`, and `--graceful` respects that.
+`--graceful` combines two of them: a `SIGTERM` first, and a `SIGKILL` if the program is still running after the timeout. The timeout can't be `0` then. Containers can be set up to stop with another signal than `SIGTERM`, and `--graceful` respects that.
 
 Programs can use all other signals for something else. Many servers reload their configuration when they get a `SIGHUP`, for example. If the program is still running a second later, killport just reports that it sent the signal.
 

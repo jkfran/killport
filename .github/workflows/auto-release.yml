@@ -10,7 +10,8 @@ name: Auto Release
 # Nothing is released unless the full CI suite passes on the bump commit.
 #
 # There are two jobs, because whoever has the key can push to main. The first one
-# runs code of the new dependencies, so it doesn't get the key.
+# runs code of the new dependencies, so it doesn't get the key. It hands over the
+# changed files before that, so that this code can't decide what is pushed.
 
 on:
   schedule:
@@ -53,9 +54,19 @@ jobs:
 
       - name: Refresh dependencies (cargo update)
         id: update
+        env:
+          # The same as in dependabot.yml: there was time to notice malicious versions.
+          CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: 7 days
         run: |
           set -euo pipefail
-          cargo update --color never 2>&1 | tee /tmp/cargo-update.log
+          # Something newer can already be in use, such as a security fix. Cargo would go back
+          # to an older version, or fail. This can wait until next month.
+          if ! cargo update --color never 2>&1 | tee /tmp/cargo-update.log ||
+            grep -q 'Downgrading .* published ' /tmp/cargo-update.log; then
+            echo "::warning::The dependencies stay as they are, because of versions that are too new"
+            git checkout Cargo.lock
+            : > /tmp/cargo-update.log
+          fi
           if git diff --quiet Cargo.lock; then
             echo "lock_changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -111,25 +122,6 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Will release v$NEW_VERSION (current v$CURRENT, $NEW_COMMITS commits since ${LAST_TAG:-the beginning})"
 
-      - name: Install cargo-audit
-        if: steps.decide.outputs.release == 'true'
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
-        with:
-          tool: cargo-audit
-
-      # CI checks all of this again after the push, but by then a bad refresh is
-      # on main as a version that can't be released.
-      - name: Verify formatting, lints, tests, MSRV, and advisories
-        if: steps.decide.outputs.release == 'true'
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          MSRV=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
-          rustup toolchain install "$MSRV" --profile minimal
-          cargo "+$MSRV" check --all-targets --locked
-          cargo audit
-
       - name: Bump version and update changelog
         if: steps.decide.outputs.release == 'true'
         env:
@@ -183,6 +175,25 @@ jobs:
             CHANGELOG.md
           if-no-files-found: error
           overwrite: true # in case of a re-run
+
+      - name: Install cargo-audit
+        if: steps.decide.outputs.release == 'true'
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-audit
+
+      # CI checks all of this again after the push, but by then a bad refresh is
+      # on main as a version that can't be released.
+      - name: Verify formatting, lints, tests, MSRV, and advisories
+        if: steps.decide.outputs.release == 'true'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          MSRV=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
+          rustup toolchain install "$MSRV" --profile minimal
+          cargo "+$MSRV" check --all-targets --locked
+          cargo audit
 
       - name: Dry run summary
         if: steps.decide.outputs.release == 'true' && inputs.dry_run == true

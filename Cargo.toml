@@ -40,6 +40,23 @@ containers = ["dep:bollard", "dep:tokio"]
 name = "killport"
 required-features = ["cli"]
 
+# These tests use the command. The ones in src work without it.
+[[test]]
+name = "containers"
+required-features = ["cli", "containers"]
+
+[[test]]
+name = "library"
+required-features = ["cli"]
+
+[[test]]
+name = "permissions"
+required-features = ["cli"]
+
+[[test]]
+name = "processes"
+required-features = ["cli"]
+
 [dependencies]
 log = "0.4.35"
 
@@ -67,6 +84,7 @@ features = [
   "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ]
 

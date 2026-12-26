@@ -2,7 +2,7 @@
 
 # Installs the latest killport release to ~/.local/bin:
 #
-#   curl -sL https://bit.ly/killport | sh
+#   curl -fsSL https://raw.githubusercontent.com/jkfran/killport/main/install.sh | sh
 #
 # Runs under plain `sh`, so no bash-only syntax.
 

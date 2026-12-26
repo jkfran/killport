@@ -19,13 +19,6 @@ const FAILED: u8 = 1;
 const NOT_FOUND: u8 = 2;
 
 fn main() -> ExitCode {
-    // This makes "killport --list | head" end quietly, instead of with a panic.
-    #[cfg(unix)]
-    // SAFETY: it's the default action, and there are no other threads yet.
-    unsafe {
-        nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_DFL);
-    }
-
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
@@ -47,6 +40,13 @@ fn main() -> ExitCode {
 
 fn parse_args() -> Result<Args, clap::Error> {
     let args = Args::try_parse()?;
+    if args.graceful && args.timeout.is_some_and(|timeout| timeout.is_zero()) {
+        return Err(Args::command().error(
+            ErrorKind::ArgumentConflict,
+            "with --graceful, the --timeout can't be 0, because programs need time to stop.\n\n  \
+             Use --signal SIGTERM --timeout 0 to ask them to stop, without waiting for it",
+        ));
+    }
     let mut ranges = args.ports.iter();
     match ranges.find(|ports| ports.count() > cli::MAX_PORTS && !args.list) {
         Some(ports) => Err(Args::command().error(
@@ -99,11 +99,6 @@ fn run(args: &Args) -> io::Result<u8> {
     let entries: Vec<Entry> = if args.list {
         let listeners = killport.find(ports.iter().copied(), args.mode)?;
         listeners.into_iter().map(Entry::listed).collect()
-    } else if args.dry_run {
-        let listeners = killport.find(ports.iter().copied(), args.mode)?;
-        let signal = (!args.graceful).then_some(args.signal);
-        let entry = |listener| Entry::planned(listener, signal);
-        listeners.into_iter().map(entry).collect()
     } else {
         let mut options = KillOptions::default();
         options.method = if args.graceful {
@@ -112,8 +107,10 @@ fn run(args: &Args) -> io::Result<u8> {
             Method::Signal(args.signal)
         };
         options.timeout = args.timeout;
+        options.dry_run = args.dry_run;
         let results = killport.kill(ports.iter().copied(), args.mode, &options)?;
-        results.into_iter().map(Entry::done).collect()
+        let entry = |result| Entry::with_result(result, args.dry_run);
+        results.into_iter().map(entry).collect()
     };
 
     let printed = if args.json {
@@ -123,7 +120,13 @@ fn run(args: &Args) -> io::Result<u8> {
     } else {
         output::print_text(&entries, ports, args.mode, args.signal)
     };
-    printed.map_err(|e| io::Error::new(e.kind(), format!("Can't print the results: {e}")))?;
+    if let Err(e) = printed {
+        // Nobody has to read all of it: "killport --list | head -5" is fine.
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            let message = format!("Can't print the results: {e}");
+            return Err(io::Error::new(e.kind(), message));
+        }
+    }
 
     Ok(if entries.iter().any(Entry::is_failed) {
         FAILED

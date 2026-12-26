@@ -32,7 +32,9 @@ pub(super) fn list() -> Result<Vec<PublishedContainer>> {
     });
     match list {
         Ok(list) => {
-            let is_in_container = is_in_container();
+            // Only Linux has this.
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            let is_in_container = is_in_container(&mounts);
             let describe = |summary| published_container(summary, is_in_container);
             Ok(list.into_iter().filter_map(describe).collect())
         }
@@ -154,7 +156,8 @@ fn ask<T>(
 }
 
 /// Connects to the Docker that the `docker` command uses: the one `DOCKER_HOST` points to,
-/// or else the one of the current context (Docker Desktop, Colima, etc).
+/// or else the one of the current context (Docker Desktop, Colima, etc). If it isn't running,
+/// there can still be a Podman.
 ///
 /// Either can also be on another computer. Those are ignored, because their containers have
 /// nothing to do with the ports of this one.
@@ -165,13 +168,17 @@ async fn connect() -> std::result::Result<Docker, DockerError> {
     }
 
     // The current context can be a leftover, while another Docker is running.
-    if let Ok(docker) = docker {
+    let candidates = [docker, Docker::connect_with_socket_defaults()];
+    for docker in candidates.into_iter().flatten() {
         let ping = docker.ping().await.map_err(to_io_error);
         if !ping.is_err_and(|e| is_not_running(&e)) {
             return Ok(docker);
         }
     }
-    Docker::connect_with_socket_defaults()
+    #[cfg(unix)]
+    return Docker::connect_with_podman_defaults();
+    #[cfg(windows)]
+    return Docker::connect_with_socket_defaults();
 }
 
 /// Picks what killport needs from the description of a container.
@@ -203,11 +210,15 @@ fn published_container(
     })
 }
 
-/// Whether killport itself runs in a container.
-fn is_in_container() -> bool {
-    // Docker creates the first one in every container, and Podman the second one.
-    let files = ["/.dockerenv", "/run/.containerenv"];
-    files.iter().any(|file| Path::new(file).exists())
+/// Whether killport itself runs in a container. This gets the list of its mounts.
+///
+/// There are simpler signs, such as the file `/.dockerenv`, but Kubernetes doesn't have it. And
+/// a system that was made from an image still has it, for example on WSL.
+fn is_in_container(mounts: &str) -> bool {
+    // Docker, Podman and Kubernetes put these files into every container.
+    let files = ["/etc/hostname", "/run/.containerenv"];
+    let mut paths = mounts.lines().filter_map(|line| line.split(' ').nth(4));
+    paths.any(|path| files.contains(&path))
 }
 
 /// Whether this computer has the address, or the container that killport runs in.
@@ -253,17 +264,29 @@ fn protocol(name: &str) -> Protocol {
 
 /// Converts an error, and finds out why if Docker couldn't be reached.
 fn to_io_error(error: DockerError) -> Error {
+    let causes = || successors(Some(&error as &dyn std::error::Error), |e| e.source());
     let kind = match &error {
-        DockerError::SocketNotFoundError(_) => ErrorKind::NotFound,
+        // It can also be in a folder that this user can't open.
+        DockerError::SocketNotFoundError(path) => {
+            let details = Path::new(path).metadata();
+            details.map_or_else(|e| e.kind(), |_| ErrorKind::NotFound)
+        }
         DockerError::IOError { err } => err.kind(),
-        _ => successors(std::error::Error::source(&error), |e| e.source())
+        _ => causes()
             .find_map(|e| e.downcast_ref::<Error>())
             .map_or(ErrorKind::Other, Error::kind),
     };
-    if kind == ErrorKind::PermissionDenied {
-        return Error::new(kind, "You don't have permission to use Docker");
-    }
-    Error::new(kind, error.to_string())
+    let message = match (&error, kind) {
+        (_, ErrorKind::PermissionDenied) => "You don't have permission to use Docker".to_string(),
+        // This one says it well.
+        (DockerError::DockerResponseServerError { .. }, _) => error.to_string(),
+        // The others only say which part of the client had a problem. The cause is better.
+        _ => format!(
+            "Docker didn't give a proper answer: {}",
+            causes().last().unwrap_or(&error)
+        ),
+    };
+    Error::new(kind, message)
 }
 
 /// Whether the error means that there is no container runtime.
@@ -374,6 +397,26 @@ mod tests {
         assert!(is_gone(&error(500, podman)));
         assert!(!is_gone(&error(500, "the network is broken")));
         assert!(!is_gone(&DockerError::RequestTimeoutError));
+    }
+
+    #[test]
+    fn containers_have_special_mounts() {
+        let root = "418 353 0:52 / / rw,relatime - overlay overlay rw,lowerdir=/a:/b\n";
+        for file in [
+            "427 418 254:1 /var/lib/docker/containers/39cd/hostname /etc/hostname rw,relatime - \
+             ext4 /dev/vda1 rw",
+            "463 455 0:24 /containers/storage/overlay-containers/5d84/userdata/.containerenv \
+             /run/.containerenv rw,relatime - tmpfs tmpfs rw",
+            "1235 1210 8:1 /var/lib/containerd/io.containerd.grpc.v1.cri/sandboxes/0c5a/hostname \
+             /etc/hostname rw,relatime - ext4 /dev/sda1 rw",
+        ] {
+            assert!(is_in_container(&format!("{root}{file}\n")), "{file}");
+        }
+        // This is a normal system, even if its files come from an image.
+        let volume = "64 27 8:1 /etc/hostname /mnt/etc/hostname rw - ext4 /dev/sda1 rw\n";
+        for mounts in ["", root, &format!("{root}{volume}")] {
+            assert!(!is_in_container(mounts), "{mounts}");
+        }
     }
 
     #[test]

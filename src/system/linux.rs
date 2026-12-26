@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{Error, Result};
 use std::path::PathBuf;
 
-pub(super) use super::unix::{is_supported, signal};
+pub(super) use super::unix::{check_signal, signal};
 
 /// The states of sockets in `/proc/net`.
 const ESTABLISHED: u8 = 0x01;

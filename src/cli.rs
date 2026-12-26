@@ -70,7 +70,8 @@ pub struct Args {
     #[arg(long)]
     pub graceful: bool,
 
-    /// How long to wait until everything has stopped, or 0 to not check it [default: 5]
+    /// How long to wait until everything has stopped, or 0 to not check it [default: 5, or 1
+    /// for signals such as SIGHUP]
     #[arg(
         long,
         value_name = "SECONDS",

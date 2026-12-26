@@ -32,21 +32,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Building killport needs Rust 1.88 or newer (it was 1.86)
 
 ### Fixed
-- If killport runs in a container that can use the Docker of its host, such as a CI job or a dev container, it leaves the containers of the host alone. It used to kill the one with the same port on the host, although that has nothing to do with the port in this container. If you want that, use `--mode container`
+- If killport runs in a container that can use the Docker of its host, such as a CI job or a dev container, it leaves the containers of the host alone. It used to kill the one with the same port on the host, although that has nothing to do with the port in this container. If you want that, use `--mode container`. killport tells you if there is such a container
 - If killport runs in a container and can't kill its main process, or can't see a process of another user, it says so. It used to report a success, or that nothing was found
 - A program that uses several of the given ports is reported for each of them. `killport 3000 3001` used to kill it, but then said that nothing was found on the second port and exited with code 2
 - If a process of another user uses the port, killport says so and suggests `sudo`. It used to say that nothing was found. This is an error with exit code 1, even with `--no-fail`. On Windows, the same goes for ports that Windows itself uses, for IIS for example
 - If killport can't find out which ports are in use, that's an error. It used to say that nothing was found
 - If one process on a port can't be killed, the others still are
+- killport finishes its work if nothing reads its output anymore, as in `killport 3000 3001 | head -1`. It used to end right there, before it had killed everything
 - killport no longer hangs if Docker doesn't respond. It stops looking for containers after 5 seconds and continues with processes, unless you use `--mode container`
-- Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. The containers of a pod share their ports, so killport tells you to stop those yourself
+- Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. If Docker isn't running, you don't need to set `DOCKER_HOST` for Podman. The containers of a pod share their ports, so killport tells you to stop those yourself
 - On Windows, killport leaves a program alone if it only has the same process ID as the one that opened the port. Windows keeps a port open while another process still uses it, and gives the ID to a new program in the meantime. killport used to kill that one
 - On Windows, administrators can kill services that run as another user. That used to fail with the error `0x5`, unless killport was started from PowerShell. If you aren't allowed to end a process, `--dry-run` already tells you to try again as Administrator
 - On Linux, killport finds programs whose main thread has ended while others continue
 - On macOS, killport finds programs whose name is long and contains letters such as `é` or `語`. It used to say that nothing was found if macOS had cut the name within such a letter
 
 ### Library
-- The interface is new, because the old one had no way to tell what really happened. It has two main functions: `find` returns what uses some ports, and `kill` returns what happened to it
+- The interface is new, because the old one had no way to tell what really happened. It has two main functions: `find` returns what uses some ports, and `kill` returns what happened to it. Your code has to change for that, even though this is a minor version. If it can't yet, `killport = "~2.0"` stays with the old one
 - To switch, replace `Killport::with_real_deps()` with `Killport::new()`, `find_target_killables` with `find`, and `kill_service_by_port` with `kill`. If you only want to kill some of the things that `find` returns, use `kill_listeners` instead of `Killable::kill`
 - It no longer brings the dependencies of the command line if you turn off the default features. Finding containers is a feature too, `containers`
 
