@@ -1,0 +1,494 @@
+//! Finds sockets in the tables of the IP Helper, which also say who they belong to.
+
+use super::{Owner, Process, Protocol, Role, Socket, role_of_program};
+use crate::Signal;
+use log::info;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::io::{Error, ErrorKind, Result};
+use std::mem::offset_of;
+use std::ptr::null_mut;
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessCommandLineInformation,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    NO_ERROR, STATUS_SUCCESS, UNICODE_STRING, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+    WaitForSingleObject,
+};
+
+/// The process called System. It has the sockets of drivers, and of programs that use the web
+/// server that is part of Windows (HTTP.sys), such as IIS.
+const SYSTEM_PID: u32 = 4;
+
+/// The exit code of processes that killport ends. It's the same as with `taskkill /F`.
+const EXIT_CODE: u32 = 1;
+
+/// Finds the sockets that listen on the wanted ports.
+pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket>> {
+    let mut entries = list_sockets()?;
+    entries.retain(|entry| is_wanted(entry.port));
+    // Many programs have a socket for IPv4 and another one for IPv6.
+    entries.sort_unstable();
+    entries.dedup();
+    if entries.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let names = list_processes()?;
+    let sockets = entries.into_iter().map(|entry| Socket {
+        port: entry.port,
+        protocol: entry.protocol,
+        owner: match names.get(&entry.pid) {
+            Some(name) => Owner::Process(describe(entry.pid, name.clone())),
+            // The process has ended, but the socket is still there. That's normal for a
+            // moment, or if a program that it started has got the socket, too.
+            None => Owner::Hidden {
+                user: None,
+                needs_permission: false,
+            },
+        },
+    });
+    Ok(sockets.collect())
+}
+
+/// An entry of a table that Windows returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Entry {
+    port: u16,
+    protocol: Protocol,
+    pid: u32,
+}
+
+/// Lists all sockets that listen, with the IDs of the processes that they belong to.
+fn list_sockets() -> Result<Vec<Entry>> {
+    let mut entries = vec![];
+    for family in [AF_INET, AF_INET6] {
+        let table = read_table(|buffer, size| {
+            // SAFETY: `size` is the size of the buffer.
+            unsafe {
+                GetExtendedTcpTable(
+                    buffer,
+                    size,
+                    FALSE,
+                    family.into(),
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            }
+        })?;
+        entries.extend(if family == AF_INET {
+            parse_table(&table, Protocol::Tcp, Layout::TCP4)
+        } else {
+            parse_table(&table, Protocol::Tcp, Layout::TCP6)
+        });
+
+        // Unlike on Linux and macOS, this includes sockets that are connected to a peer,
+        // because Windows doesn't tell which UDP sockets are.
+        let table = read_table(|buffer, size| {
+            // SAFETY: `size` is the size of the buffer.
+            unsafe {
+                GetExtendedUdpTable(buffer, size, FALSE, family.into(), UDP_TABLE_OWNER_PID, 0)
+            }
+        })?;
+        entries.extend(if family == AF_INET {
+            parse_table(&table, Protocol::Udp, Layout::UDP4)
+        } else {
+            parse_table(&table, Protocol::Udp, Layout::UDP6)
+        });
+    }
+    Ok(entries)
+}
+
+/// Reads a table. `get_table` gets a buffer and its size. If that's too small, it has to set
+/// the size that it needs.
+fn read_table(get_table: impl Fn(*mut c_void, &mut u32) -> u32) -> Result<Vec<u8>> {
+    // The table can grow in the meantime, so the size isn't always enough the second time.
+    let mut size = 16 * 1024;
+    loop {
+        // Windows expects memory that is aligned for the numbers in the table.
+        let mut buffer = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        match get_table(buffer.as_mut_ptr().cast(), &mut size) {
+            NO_ERROR => return Ok(buffer.into_iter().flat_map(u32::to_ne_bytes).collect()),
+            ERROR_INSUFFICIENT_BUFFER => {}
+            error => {
+                let error = Error::from_raw_os_error(error as i32);
+                return Err(Error::new(
+                    error.kind(),
+                    format!("Can't find out which ports are in use: {error}"),
+                ));
+            }
+        }
+    }
+}
+
+/// Where the fields are in the rows of a table.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    row_size: usize,
+    port: usize,
+    pid: usize,
+}
+
+impl Layout {
+    const TCP4: Self = Self {
+        row_size: size_of::<MIB_TCPROW_OWNER_PID>(),
+        port: offset_of!(MIB_TCPROW_OWNER_PID, dwLocalPort),
+        pid: offset_of!(MIB_TCPROW_OWNER_PID, dwOwningPid),
+    };
+    const TCP6: Self = Self {
+        row_size: size_of::<MIB_TCP6ROW_OWNER_PID>(),
+        port: offset_of!(MIB_TCP6ROW_OWNER_PID, dwLocalPort),
+        pid: offset_of!(MIB_TCP6ROW_OWNER_PID, dwOwningPid),
+    };
+    const UDP4: Self = Self {
+        row_size: size_of::<MIB_UDPROW_OWNER_PID>(),
+        port: offset_of!(MIB_UDPROW_OWNER_PID, dwLocalPort),
+        pid: offset_of!(MIB_UDPROW_OWNER_PID, dwOwningPid),
+    };
+    const UDP6: Self = Self {
+        row_size: size_of::<MIB_UDP6ROW_OWNER_PID>(),
+        port: offset_of!(MIB_UDP6ROW_OWNER_PID, dwLocalPort),
+        pid: offset_of!(MIB_UDP6ROW_OWNER_PID, dwOwningPid),
+    };
+}
+
+/// Reads the rows of a table. It starts with the number of rows, and the rest of the buffer
+/// can be unused.
+fn parse_table(table: &[u8], protocol: Protocol, layout: Layout) -> Vec<Entry> {
+    let number = |bytes: &[u8], offset: usize| -> Option<u32> {
+        let bytes = bytes.get(offset..offset + size_of::<u32>())?;
+        bytes.try_into().ok().map(u32::from_ne_bytes)
+    };
+    let count = number(table, 0).unwrap_or_default() as usize;
+    let rows = table.get(size_of::<u32>()..).unwrap_or_default();
+    let entries = rows.chunks_exact(layout.row_size).take(count);
+    entries
+        .filter_map(|row| {
+            Some(Entry {
+                // The first two bytes are the port, in the order that networks use.
+                port: u16::from_be(number(row, layout.port)? as u16),
+                protocol,
+                pid: number(row, layout.pid)?,
+            })
+        })
+        // PID 0 isn't a real process. It gets the sockets whose process is gone.
+        .filter(|entry| entry.pid != 0)
+        .collect()
+}
+
+/// A handle that is closed when it's no longer needed.
+struct Handle(HANDLE);
+
+impl Handle {
+    /// Returns the last error if the handle isn't valid.
+    fn new(handle: HANDLE) -> Result<Self> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    fn open_process(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
+        // SAFETY: this has no requirements.
+        Self::new(unsafe { OpenProcess(access, FALSE, pid) })
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: nobody else uses the handle.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Lists the names of all processes with their IDs.
+fn list_processes() -> Result<HashMap<u32, String>> {
+    // SAFETY: this has no requirements.
+    let list = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut names = HashMap::new();
+    // SAFETY: the entry says how large it is.
+    let mut is_valid = unsafe { Process32FirstW(list.0, &mut entry) } != FALSE;
+    while is_valid {
+        let name = entry.szExeFile.iter().copied().take_while(|c| *c != 0);
+        let name: Vec<u16> = name.collect();
+        names.insert(entry.th32ProcessID, String::from_utf16_lossy(&name));
+        // SAFETY: as above.
+        is_valid = unsafe { Process32NextW(list.0, &mut entry) } != FALSE;
+    }
+    Ok(names)
+}
+
+fn describe(pid: u32, name: String) -> Process {
+    // This isn't allowed for every process.
+    let handle = Handle::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok();
+    let started = handle.as_ref().map(start_time);
+    let is_part_of_windows = pid == SYSTEM_PID || handle.as_ref().is_some_and(is_critical);
+    Process {
+        started: started.unwrap_or_default(),
+        role: if is_part_of_windows {
+            Role::System
+        } else {
+            role_of_program(&name)
+        },
+        pid,
+        name,
+    }
+}
+
+/// Whether Windows crashes when the process ends.
+fn is_critical(process: &Handle) -> bool {
+    let mut is_critical = FALSE;
+    // SAFETY: the handle is valid.
+    let result = unsafe { IsProcessCritical(process.0, &mut is_critical) };
+    result != FALSE && is_critical != FALSE
+}
+
+/// Returns when a process was started, in units of 100 nanoseconds. It's 0 if Windows
+/// doesn't tell.
+fn start_time(process: &Handle) -> u64 {
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the handle is valid.
+    unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) };
+    u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime)
+}
+
+/// Whether the handle belongs to `process`, and not to another one that got the same ID
+/// later. Windows uses them again very soon.
+fn is_handle_of(handle: &Handle, process: &Process) -> bool {
+    process.started == 0 || process.started == start_time(handle)
+}
+
+/// Whether the process is still running.
+pub(super) fn is_running(process: &Process) -> bool {
+    let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    match Handle::open_process(process.pid, access) {
+        Ok(handle) => {
+            // SAFETY: the handle is valid. It's signaled once the process has exited.
+            let is_running = unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT;
+            is_running && is_handle_of(&handle, process)
+        }
+        // This isn't allowed for every process. It's also an error if there is none.
+        Err(_) => {
+            list_processes().is_ok_and(|names| names.get(&process.pid) == Some(&process.name))
+        }
+    }
+}
+
+/// Ends a process. Windows has no signals, so there is nothing else that it can do for them.
+/// It's fine if the process is already gone.
+pub(super) fn signal(process: &Process, signal: Signal) -> Result<()> {
+    if !signal.ends_program() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("Windows can't send {signal} to a process"),
+        ));
+    }
+
+    info!("Ending '{}' (PID {})", process.name, process.pid);
+    let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+    let result = Handle::open_process(process.pid, access).and_then(|handle| {
+        if !is_handle_of(&handle, process) {
+            return Ok(());
+        }
+        // SAFETY: the handle is valid.
+        match unsafe { TerminateProcess(handle.0, EXIT_CODE) } {
+            FALSE => Err(Error::last_os_error()),
+            _ => Ok(()),
+        }
+    });
+    match result {
+        // It's an error if the process has already ended.
+        Err(_) if !is_running(process) => Ok(()),
+        result => result,
+    }
+}
+
+/// Returns the command that a process was started with.
+pub(crate) fn command_line(pid: u32) -> Option<String> {
+    let process = Handle::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let query = |buffer: *mut c_void, size: usize, needed: &mut u32| {
+        // SAFETY: the handle is valid, and `size` is the size of the buffer.
+        unsafe {
+            NtQueryInformationProcess(
+                process.0,
+                ProcessCommandLineInformation,
+                buffer,
+                size as u32,
+                needed,
+            )
+        }
+    };
+
+    // Without a buffer, it returns the size.
+    let mut size = 0;
+    query(null_mut(), 0, &mut size);
+    // This is a UNICODE_STRING, followed by the text that it points to.
+    let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+    if (size as usize) < size_of::<UNICODE_STRING>()
+        || query(buffer.as_mut_ptr().cast(), size as usize, &mut size) != STATUS_SUCCESS
+    {
+        return None;
+    }
+    // SAFETY: Windows has written it there. The buffer is large enough, and aligned for the
+    // pointer that it contains.
+    let text = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read() };
+    // SAFETY: the text is in the buffer. Its length is in bytes.
+    let text = unsafe {
+        std::slice::from_raw_parts(text.Buffer.cast_const(), usize::from(text.Length) / 2)
+    };
+    Some(String::from_utf16_lossy(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    /// Starts a program that does nothing for a minute.
+    fn start() -> (Child, Process) {
+        let mut ping = Command::new("ping");
+        let child = ping.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+        let child = child.spawn().unwrap();
+        let names = list_processes().unwrap();
+        let process = describe(child.id(), names[&child.id()].clone());
+        (child, process)
+    }
+
+    #[test]
+    fn processes_can_be_ended() {
+        let (mut child, process) = start();
+        assert_eq!(process.name.to_lowercase(), "ping.exe");
+        assert_ne!(process.started, 0);
+        assert_eq!(process.role, Role::Program);
+        assert!(is_running(&process));
+
+        signal(&process, Signal::TERM).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(EXIT_CODE as i32));
+        assert!(!is_running(&process));
+        signal(&process, Signal::KILL).unwrap();
+    }
+
+    #[test]
+    fn a_process_id_can_belong_to_another_process() {
+        let (mut child, process) = start();
+        let former = Process {
+            started: process.started - 1,
+            ..process.clone()
+        };
+        assert!(!is_running(&former));
+        signal(&former, Signal::KILL).unwrap();
+        sleep(Duration::from_millis(200));
+        assert!(is_running(&process));
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn other_signals_are_an_error() {
+        let (mut child, process) = start();
+        let error = signal(&process, Signal::HUP).unwrap_err();
+        assert_eq!(error.to_string(), "Windows can't send SIGHUP to a process");
+        assert!(is_running(&process));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn windows_itself_is_recognized() {
+        let names = list_processes().unwrap();
+        let system = describe(SYSTEM_PID, names[&SYSTEM_PID].clone());
+        assert_eq!(system.role, Role::System);
+        assert!(is_running(&system));
+        assert_eq!(command_line(SYSTEM_PID), None);
+    }
+
+    #[test]
+    fn tables_can_be_parsed() {
+        // Each row is a number for each field, and the port is in the order of networks.
+        let table = |rows: &[&[u32]], count: u32| -> Vec<u8> {
+            let numbers = [count].into_iter().chain(rows.concat());
+            numbers.flat_map(u32::to_ne_bytes).collect()
+        };
+        let port = |port: u16| u32::from(port.to_be());
+        let entry = |port, protocol, pid| Entry {
+            port,
+            protocol,
+            pid,
+        };
+
+        let localhost = u32::from_ne_bytes([127, 0, 0, 1]);
+        let tcp4 = table(
+            &[
+                &[2, localhost, port(8080), 0, 0, 42],
+                &[2, 0, port(80), 0, 0, 4],
+                // This belongs to nobody, and the last row is unused.
+                &[2, 0, port(81), 0, 0, 0],
+                &[9, 9, 9, 9, 9, 9],
+            ],
+            3,
+        );
+        assert_eq!(
+            parse_table(&tcp4, Protocol::Tcp, Layout::TCP4),
+            [entry(8080, Protocol::Tcp, 42), entry(80, Protocol::Tcp, 4)]
+        );
+        let tcp6 = table(&[&[0, 0, 0, 0, 0, port(443), 0, 0, 0, 0, 0, 0, 2, 7]], 1);
+        assert_eq!(
+            parse_table(&tcp6, Protocol::Tcp, Layout::TCP6),
+            [entry(443, Protocol::Tcp, 7)]
+        );
+        let udp4 = table(&[&[0, port(5353), 8]], 1);
+        assert_eq!(
+            parse_table(&udp4, Protocol::Udp, Layout::UDP4),
+            [entry(5353, Protocol::Udp, 8)]
+        );
+        let udp6 = table(&[&[0, 0, 0, 0, 0, port(53), 9]], 1);
+        assert_eq!(
+            parse_table(&udp6, Protocol::Udp, Layout::UDP6),
+            [entry(53, Protocol::Udp, 9)]
+        );
+
+        // The buffer is shorter than it should be.
+        assert_eq!(parse_table(&[], Protocol::Tcp, Layout::TCP4), []);
+        let cut = &tcp4[..tcp4.len() - 60];
+        assert_eq!(parse_table(cut, Protocol::Tcp, Layout::TCP4).len(), 1);
+    }
+
+    #[test]
+    fn tables_can_grow() {
+        let calls = std::cell::Cell::new(0);
+        let table = read_table(|_, size| {
+            calls.set(calls.get() + 1);
+            if *size < 40_000 {
+                *size += 16_000;
+                ERROR_INSUFFICIENT_BUFFER
+            } else {
+                NO_ERROR
+            }
+        });
+        assert!(table.unwrap().len() >= 40_000);
+        assert_eq!(calls.get(), 3);
+
+        let error = read_table(|_, _| 5).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+}

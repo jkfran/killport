@@ -1,0 +1,235 @@
+//! Finds sockets in `/proc/net`, and the processes that they belong to in `/proc/<pid>/fd`.
+
+use super::unix::{Search, SystemSocket};
+use super::{Process, Protocol, Role, Socket, role_of_program};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Error, Result};
+
+pub(super) use super::unix::signal;
+
+/// The states of sockets in `/proc/net`.
+const ESTABLISHED: u8 = 0x01;
+const LISTEN: u8 = 0x0A;
+
+/// Finds the sockets that listen on the wanted ports.
+pub(super) fn find_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<Vec<Socket>> {
+    let sockets = list_sockets(is_wanted)?;
+    if sockets.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut search = Search::new(sockets.clone());
+    for entry in fs::read_dir("/proc")?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        // Nothing is found for processes that exit in the meantime, or that this user
+        // isn't allowed to look at.
+        let ids: Vec<u64> = socket_ids(pid)
+            .filter(|id| sockets.contains_key(id))
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        if let Some(process) = find_process(pid) {
+            for id in ids {
+                search.found(id, sockets[&id].port, sockets[&id].protocol, &process);
+            }
+        }
+    }
+    search.finish(|| list_sockets(is_wanted))
+}
+
+/// Lists the sockets that listen on the wanted ports, with their inodes.
+fn list_sockets(is_wanted: &dyn Fn(u16) -> bool) -> Result<HashMap<u64, SystemSocket>> {
+    let mut sockets = HashMap::new();
+    for (table, protocol) in [
+        ("tcp", Protocol::Tcp),
+        ("tcp6", Protocol::Tcp),
+        ("udp", Protocol::Udp),
+        ("udp6", Protocol::Udp),
+    ] {
+        let path = format!("/proc/net/{table}");
+        let table = match fs::read_to_string(&path) {
+            Ok(table) => table,
+            // It doesn't exist if IPv6 is turned off.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.ends_with('6') => continue,
+            Err(e) => {
+                return Err(Error::new(
+                    e.kind(),
+                    format!("Can't find out which ports are in use, because of {path}: {e}"),
+                ));
+            }
+        };
+        let listening = table
+            .lines()
+            .filter_map(|line| parse_socket(line, protocol));
+        sockets.extend(listening.filter(|(_, socket)| is_wanted(socket.port)));
+    }
+    Ok(sockets)
+}
+
+/// Reads a line of a table in `/proc/net`. Returns the inode and the socket if it listens.
+fn parse_socket(line: &str, protocol: Protocol) -> Option<(u64, SystemSocket)> {
+    //   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid ...
+    //    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 ...
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let [_, local, _, state, _, _, _, uid, _, inode, ..] = fields[..] else {
+        return None;
+    };
+    let state = u8::from_str_radix(state, 16).ok()?;
+    let is_listening = match protocol {
+        Protocol::Tcp => state == LISTEN,
+        // UDP has no state for that. Its sockets count as clients once they are connected.
+        _ => state != ESTABLISHED,
+    };
+    let (_, port) = local.rsplit_once(':')?;
+    let socket = SystemSocket {
+        port: u16::from_str_radix(port, 16).ok()?,
+        protocol,
+        uid: uid.parse().ok()?,
+    };
+    is_listening.then_some((inode.parse().ok()?, socket))
+}
+
+/// Returns the inodes of the sockets that a process has open.
+fn socket_ids(pid: u32) -> impl Iterator<Item = u64> {
+    let files = fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten();
+    files.flatten().filter_map(|file| {
+        // The links of sockets look like "socket:[12345]".
+        let link = fs::read_link(file.path()).ok()?;
+        let id = link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+        id.parse().ok()
+    })
+}
+
+/// Returns details about a process, or `None` if it's gone.
+pub(super) fn find_process(pid: u32) -> Option<Process> {
+    let status = Status::read(pid)?;
+    let program = fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let program = program.as_ref().and_then(|path| path.file_name());
+    let name = match program.map(|name| name.to_string_lossy()) {
+        // An update can replace the file of a program that is running.
+        Some(name) => name.strip_suffix(" (deleted)").unwrap_or(&name).to_string(),
+        None => status.name,
+    };
+
+    // Lima can forward all ports of a virtual machine with a single SSH connection. Its
+    // title is "ssh: /home/me/.lima/default/ssh.sock [mux]".
+    let is_ssh_of_lima = name == "ssh"
+        && command_line(pid)
+            .is_some_and(|title| title.starts_with("ssh: ") && title.contains("/ssh.sock"));
+    let role = if is_ssh_of_lima {
+        Role::ContainerRuntime
+    } else {
+        role_of_program(&name)
+    };
+    Some(Process {
+        pid,
+        name,
+        started: status.started,
+        role,
+    })
+}
+
+/// Returns the command that a process was started with.
+pub(crate) fn command_line(pid: u32) -> Option<String> {
+    let arguments = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let arguments = String::from_utf8_lossy(&arguments);
+    Some(arguments.trim_end_matches('\0').replace('\0', " "))
+}
+
+/// Whether the process is still running.
+///
+/// A process that has exited stays around as a zombie until its parent collects it, but its
+/// files and sockets are closed. If it has other threads that are still running, they
+/// aren't.
+pub(super) fn is_running(process: &Process) -> bool {
+    Status::read(process.pid).is_some_and(|status| {
+        let has_exited = matches!(status.state, 'Z' | 'X') && status.threads <= 1;
+        status.started == process.started && !has_exited
+    })
+}
+
+/// The parts of `/proc/<pid>/stat` that killport needs.
+#[derive(Debug, PartialEq, Eq)]
+struct Status {
+    /// The name of the main thread, which can be different from the one of the program.
+    name: String,
+    state: char,
+    threads: u64,
+    /// In clock ticks after the system was started.
+    started: u64,
+}
+
+impl Status {
+    fn read(pid: u32) -> Option<Self> {
+        let text = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        Self::parse(&String::from_utf8_lossy(&text))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        // The name can contain anything, even spaces and parentheses.
+        let (start, rest) = text.rsplit_once(')')?;
+        let (_, name) = start.split_once('(')?;
+        // The manual, proc_pid_stat(5), counts the PID and the name as fields 1 and 2.
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let field = |number: usize| fields.get(number - 3);
+        Some(Self {
+            name: name.to_string(),
+            state: field(3)?.chars().next()?,
+            threads: field(20)?.parse().ok()?,
+            started: field(22)?.parse().ok()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listening_sockets_are_recognized() {
+        let parse = |line: &str, protocol| {
+            parse_socket(line, protocol).map(|(id, socket)| (id, socket.port, socket.uid))
+        };
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+        let listening = "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0";
+        let client = "   1: 0100007F:1F90 0100007F:0050 01 00000000:00000000 00:00000000 00000000  1000        0 12346 1 0000000000000000 20 4 30 10 -1";
+        let ipv6 = "   0: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 0000000000000000 100 0 0 10 0";
+        assert_eq!(parse(header, Protocol::Tcp), None);
+        assert_eq!(parse(listening, Protocol::Tcp), Some((12345, 8080, 1000)));
+        assert_eq!(parse(client, Protocol::Tcp), None);
+        assert_eq!(parse(ipv6, Protocol::Tcp), Some((777, 80, 0)));
+
+        let udp = "  100: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   107        0 1300 2 0000000000000000 0";
+        let connected = "  101: 0100007F:14E9 0100007F:0035 01 00000000:00000000 00:00000000 00000000   107        0 1301 2 0000000000000000 0";
+        assert_eq!(parse(udp, Protocol::Udp), Some((1300, 5353, 107)));
+        assert_eq!(parse(connected, Protocol::Udp), None);
+    }
+
+    #[test]
+    fn status_can_be_parsed() {
+        let status = |name: &str| {
+            format!("4242 ({name}) S 1 4242 4242 0 -1 4194560 1 0 0 0 7 3 0 0 20 0 11 0 98765 1 2")
+        };
+        for name in ["node", "a b", "x) R 1 (y", ""] {
+            let expected = Status {
+                name: name.to_string(),
+                state: 'S',
+                threads: 11,
+                started: 98765,
+            };
+            assert_eq!(Status::parse(&status(name)), Some(expected));
+        }
+        assert_eq!(Status::parse(""), None);
+        assert_eq!(Status::parse("4242 (node) S 1 4242"), None);
+    }
+}

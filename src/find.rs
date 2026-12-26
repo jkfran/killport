@@ -1,0 +1,493 @@
+//! Finds out what uses a port, and whether killport may kill it.
+
+use crate::system::{
+    Container, Owner, Process, Protocol, PublishedContainer, Role, Socket, System,
+};
+use crate::{Mode, PortRange};
+use log::{debug, warn};
+use std::fmt;
+use std::io::{ErrorKind, Result};
+
+/// A process or container that listens on a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Listener {
+    /// The port.
+    pub port: u16,
+    /// The protocols that it uses on this port.
+    pub protocols: Vec<Protocol>,
+    /// The process or container.
+    pub service: Service,
+    /// Why killport refuses to kill it. It's `None` if killport doesn't.
+    pub refusal: Option<Refusal>,
+}
+
+impl Listener {
+    /// Whether both are the same process or container on the same port.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.port == other.port && self.service.is_same(&other.service)
+    }
+}
+
+/// Something that can listen on a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Service {
+    /// A native process.
+    Process(Process),
+    /// A container that publishes the port.
+    Container(Container),
+    /// A process that the system doesn't show.
+    Hidden {
+        /// The user that it belongs to, if the system tells.
+        user: Option<String>,
+    },
+}
+
+impl Service {
+    /// Whether both are the same process or container.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Process(process), Self::Process(other)) => process.is_same(other),
+            (Self::Container(container), Self::Container(other)) => container.id == other.id,
+            _ => self == other,
+        }
+    }
+}
+
+impl fmt::Display for Service {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Service::Process(process) => {
+                write!(f, "process '{}' (PID {})", process.name, process.pid)
+            }
+            Service::Container(container) => write!(f, "container '{}'", container.name),
+            Service::Hidden { user: Some(user) } => write!(f, "a process of user '{user}'"),
+            Service::Hidden { user: None } => write!(f, "an unknown process"),
+        }
+    }
+}
+
+/// A reason not to kill something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The system only shows the process to its own user and to the administrator.
+    NoPermission,
+    /// The system says that the port is in use, but not by which process.
+    Unknown,
+    /// It's launchd, systemd, or a part of Windows. It listens on the port for another
+    /// program.
+    System,
+    /// Containers or virtual machines depend on it. [`Mode::Process`] allows to kill it
+    /// anyway.
+    ContainerRuntime,
+    /// The container shares its network with others, so any of them could use the port.
+    SharedNetwork,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Refusal::NoPermission => "you don't have permission to access it",
+            Refusal::Unknown => "the system doesn't tell which process it is",
+            Refusal::System => "it's a part of the system that listens for other programs",
+            Refusal::ContainerRuntime => "containers or virtual machines depend on it",
+            Refusal::SharedNetwork => {
+                "it shares its network with other containers, so any of them could use the port"
+            }
+        })
+    }
+}
+
+/// Looks at ports, which can be necessary several times.
+pub(crate) struct Search<'a, S> {
+    pub system: &'a S,
+    pub ports: Vec<PortRange>,
+    pub mode: Mode,
+    /// Whether there is a container runtime that can't be used. It can take a few seconds to
+    /// find that out, so it only gets one chance.
+    is_runtime_broken: bool,
+}
+
+impl<'a, S: System> Search<'a, S> {
+    pub fn new(system: &'a S, ports: Vec<PortRange>, mode: Mode) -> Self {
+        Self {
+            system,
+            ports,
+            mode,
+            is_runtime_broken: false,
+        }
+    }
+
+    /// Finds out what uses the ports right now.
+    pub fn look(&mut self) -> Result<Found> {
+        // The sockets come first. If a container starts in between, its forwarder is missing
+        // then, instead of looking like a leftover.
+        let sockets = match self.system.find_sockets(&|port| self.is_wanted(port)) {
+            // They aren't essential for containers.
+            Err(e) if self.mode == Mode::Container => {
+                debug!("{e}");
+                vec![]
+            }
+            sockets => sockets?,
+        };
+        let containers = self.list_containers()?;
+        Ok(self.sort_out(sockets, &containers))
+    }
+
+    fn is_wanted(&self, port: u16) -> bool {
+        // Sockets that don't have a port yet say that it's 0.
+        port != 0 && self.ports.iter().any(|ports| ports.contains(port))
+    }
+
+    fn list_containers(&mut self) -> Result<Vec<PublishedContainer>> {
+        if self.mode == Mode::Process || self.is_runtime_broken {
+            return Ok(vec![]);
+        }
+        match self.system.list_containers() {
+            Err(e) if self.mode == Mode::Auto => {
+                self.is_runtime_broken = true;
+                match e.kind() {
+                    // That's normal for many users. What forwards the ports of containers
+                    // belongs to someone else then, so it can't be killed by accident.
+                    ErrorKind::PermissionDenied | ErrorKind::Unsupported => debug!("{e}"),
+                    _ => warn!("Containers were not checked: {e}"),
+                }
+                Ok(vec![])
+            }
+            containers => containers,
+        }
+    }
+
+    /// Decides what is a listener of its own, and what may be killed.
+    fn sort_out(&self, sockets: Vec<Socket>, containers: &[PublishedContainer]) -> Found {
+        let mut listeners = vec![];
+        for PublishedContainer { container, ports } in containers {
+            for port in ports.iter().filter(|port| self.is_wanted(port.port)) {
+                // Only containers that share a network, like those in a Podman pod, can
+                // publish the same port of the same address.
+                let mut others = containers.iter().filter(|c| c.container.id != container.id);
+                let is_shared = others.any(|other| other.ports.contains(port));
+                let service = Service::Container(container.clone());
+                let refusal = is_shared.then_some(Refusal::SharedNetwork);
+                add(&mut listeners, port.port, port.protocol, service, refusal);
+            }
+        }
+
+        let mut forwarders = vec![];
+        for socket in &sockets {
+            if is_forwarder(socket, &sockets, containers) {
+                forwarders.push(socket.clone());
+            } else if self.mode != Mode::Container {
+                let service = match &socket.owner {
+                    Owner::Process(process) => Service::Process(process.clone()),
+                    Owner::Hidden { user, .. } => Service::Hidden { user: user.clone() },
+                };
+                let refusal = self.refusal_for(&socket.owner);
+                add(
+                    &mut listeners,
+                    socket.port,
+                    socket.protocol,
+                    service,
+                    refusal,
+                );
+            }
+        }
+
+        listeners.sort_by_key(|listener| {
+            let order = match &listener.service {
+                Service::Container(_) => 0,
+                Service::Process(process) => process.pid,
+                Service::Hidden { .. } => u32::MAX,
+            };
+            (listener.port, order)
+        });
+        Found {
+            listeners,
+            forwarders,
+            sockets,
+        }
+    }
+
+    /// Returns the reason not to kill something, if there is one.
+    fn refusal_for(&self, owner: &Owner) -> Option<Refusal> {
+        let role = match owner {
+            Owner::Process(process) => process.role(),
+            Owner::Hidden {
+                needs_permission: true,
+                ..
+            } => return Some(Refusal::NoPermission),
+            Owner::Hidden { .. } => return Some(Refusal::Unknown),
+        };
+        let is_needed = match role {
+            Role::Program => false,
+            Role::System => return Some(Refusal::System),
+            // The container that uses the port can belong to another container runtime.
+            Role::ContainerRuntime => true,
+            // It's a leftover if its container isn't there.
+            Role::DockerProxy => self.is_runtime_broken,
+        };
+        (is_needed && self.mode != Mode::Process).then_some(Refusal::ContainerRuntime)
+    }
+}
+
+/// Whether the socket just forwards its port to a container.
+///
+/// Another program can use the same port, but with another address, so this has to tell them
+/// apart. The most likely one is a known container runtime. Without root, it can also be
+/// hidden. If there is neither, it's better to suspect all of them than to kill the wrong one.
+fn is_forwarder(socket: &Socket, sockets: &[Socket], containers: &[PublishedContainer]) -> bool {
+    let doubt = |socket: &Socket| match &socket.owner {
+        Owner::Process(process) => match process.role() {
+            Role::ContainerRuntime | Role::DockerProxy => 0,
+            Role::Program | Role::System => 2,
+        },
+        Owner::Hidden { .. } => 1,
+    };
+    let endpoint = (socket.port, socket.protocol);
+    let mut published = containers.iter().flat_map(|container| &container.ports);
+    published.any(|port| (port.port, port.protocol) == endpoint)
+        && sockets
+            .iter()
+            .filter(|other| (other.port, other.protocol) == endpoint)
+            .all(|other| doubt(socket) <= doubt(other))
+}
+
+/// Adds a listener, or just the protocol if the listener is already there.
+fn add(
+    listeners: &mut Vec<Listener>,
+    port: u16,
+    protocol: Protocol,
+    service: Service,
+    refusal: Option<Refusal>,
+) {
+    let known = listeners.iter_mut().find(|listener| {
+        listener.port == port && listener.service == service && listener.refusal == refusal
+    });
+    match known {
+        Some(listener) => {
+            listener.protocols.push(protocol);
+            listener.protocols.sort_unstable();
+            listener.protocols.dedup();
+        }
+        None => listeners.push(Listener {
+            port,
+            protocols: vec![protocol],
+            service,
+            refusal,
+        }),
+    }
+}
+
+/// What uses some ports.
+#[derive(Debug)]
+pub(crate) struct Found {
+    pub listeners: Vec<Listener>,
+    /// The sockets that just forward their port to one of the containers.
+    pub forwarders: Vec<Socket>,
+    /// All sockets that were seen.
+    pub sockets: Vec<Socket>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::fake::{Computer, tcp, udp};
+
+    /// Describes what is found on all ports, with one line for each listener.
+    fn find(computer: &Computer, mode: Mode) -> Vec<String> {
+        let mut search = Search::new(computer, vec![PortRange::ALL], mode);
+        let found = search.look().unwrap();
+        found.listeners.iter().map(describe).collect()
+    }
+
+    fn describe(listener: &Listener) -> String {
+        let protocols: Vec<String> = listener.protocols.iter().map(|p| p.to_string()).collect();
+        let refusal = listener.refusal.map(|refusal| format!(" ({refusal:?})"));
+        format!(
+            "{}/{}: {}{}",
+            listener.port,
+            protocols.join("+"),
+            listener.service,
+            refusal.unwrap_or_default()
+        )
+    }
+
+    #[test]
+    fn processes_and_containers_are_found() {
+        let computer = Computer::new(|now| {
+            now.start(42, "node", [tcp(3000), udp(3000), tcp(3001)]);
+            now.start(41, "node", [tcp(3000)]);
+            now.publish("db", [tcp(5432), udp(5432)]);
+            now.start(7, "docker-proxy", [tcp(5432)]);
+            now.start(8, "docker-proxy", [udp(5432)]);
+        });
+        let processes = [
+            "3000/tcp: process 'node' (PID 41)",
+            "3000/tcp+udp: process 'node' (PID 42)",
+            "3001/tcp: process 'node' (PID 42)",
+        ];
+        let container = "5432/tcp+udp: container 'db'";
+        assert_eq!(
+            find(&computer, Mode::Auto),
+            [&processes[..], &[container]].concat()
+        );
+        assert_eq!(find(&computer, Mode::Container), [container]);
+        let forwarders = [
+            "5432/tcp: process 'docker-proxy' (PID 7)",
+            "5432/udp: process 'docker-proxy' (PID 8)",
+        ];
+        assert_eq!(
+            find(&computer, Mode::Process),
+            [&processes[..], &forwarders].concat()
+        );
+    }
+
+    #[test]
+    fn only_wanted_ports_matter() {
+        let computer = Computer::new(|now| {
+            now.start(
+                42,
+                "node",
+                [tcp(0), tcp(2999), tcp(3000), tcp(3010), tcp(3011)],
+            );
+            now.publish("db", [tcp(3005), tcp(5432)]);
+        });
+        let ports = vec![(3000..=3010).into(), 0.into()];
+        let found = Search::new(&computer, ports, Mode::Auto).look().unwrap();
+        let ports: Vec<u16> = found.listeners.iter().map(|l| l.port).collect();
+        assert_eq!(ports, [3000, 3005, 3010]);
+    }
+
+    #[test]
+    fn programs_next_to_a_container_are_told_apart() {
+        // The runtime is known, so the other one is just a program that uses another address.
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.start(7, "docker-proxy", [tcp(8080)]);
+            now.start(42, "node", [tcp(8080)]);
+        });
+        let node = "8080/tcp: process 'node' (PID 42)";
+        let web = "8080/tcp: container 'web'";
+        assert_eq!(find(&computer, Mode::Auto), [web, node]);
+
+        // A hidden process probably belongs to the runtime.
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.hide("root", tcp(8080));
+            now.start(42, "node", [tcp(8080)]);
+        });
+        assert_eq!(find(&computer, Mode::Auto), [web, node]);
+
+        // This could be a runtime that killport doesn't know yet.
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.start(42, "node", [tcp(8080)]);
+        });
+        assert_eq!(find(&computer, Mode::Auto), [web]);
+
+        // The container only uses UDP.
+        let computer = Computer::new(|now| {
+            now.publish("web", [udp(8080)]);
+            now.start(42, "node", [tcp(8080)]);
+        });
+        let web = "8080/udp: container 'web'";
+        assert_eq!(find(&computer, Mode::Auto), [web, node]);
+    }
+
+    #[test]
+    fn containers_are_protected() {
+        let computer = Computer::new(|now| {
+            now.start(1, "systemd", [tcp(22)]);
+            now.start(5, "com.docker.backend", [tcp(80)]);
+            now.start(6, "docker-proxy", [tcp(81)]);
+        });
+        let systemd = "22/tcp: process 'systemd' (PID 1) (System)";
+        let backend = "80/tcp: process 'com.docker.backend' (PID 5)";
+        let proxy = "81/tcp: process 'docker-proxy' (PID 6)";
+        let protected = |process| format!("{process} (ContainerRuntime)");
+        assert_eq!(
+            find(&computer, Mode::Auto),
+            [systemd, &protected(backend), proxy]
+        );
+        assert_eq!(find(&computer, Mode::Process), [systemd, backend, proxy]);
+
+        // It isn't known whether the docker-proxy is a leftover.
+        computer.change(|now| now.break_docker(ErrorKind::TimedOut));
+        assert_eq!(
+            find(&computer, Mode::Auto),
+            [systemd, &protected(backend), &protected(proxy)]
+        );
+        assert_eq!(find(&computer, Mode::Process), [systemd, backend, proxy]);
+    }
+
+    #[test]
+    fn containers_can_share_a_network() {
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.publish("db", [tcp(8080)]);
+            now.publish("other", [tcp(9090)]);
+            now.start(7, "rootlessport", [tcp(8080), tcp(9090)]);
+        });
+        let expected = [
+            "8080/tcp: container 'web' (SharedNetwork)",
+            "8080/tcp: container 'db' (SharedNetwork)",
+            "9090/tcp: container 'other'",
+        ];
+        assert_eq!(find(&computer, Mode::Auto), expected);
+        assert_eq!(find(&computer, Mode::Container), expected);
+    }
+
+    #[test]
+    fn hidden_processes_are_mentioned() {
+        let computer = Computer::new(|now| {
+            now.hide("root", tcp(80));
+            now.hide("root", udp(80));
+        });
+        let expected = "80/tcp+udp: a process of user 'root' (NoPermission)";
+        assert_eq!(find(&computer, Mode::Auto), [expected]);
+        assert_eq!(find(&computer, Mode::Process), [expected]);
+        assert_eq!(find(&computer, Mode::Container), [""; 0]);
+    }
+
+    #[test]
+    fn docker_is_not_needed_for_processes() {
+        let computer = Computer::new(|now| {
+            now.start(42, "node", [tcp(3000)]);
+            now.break_docker(ErrorKind::TimedOut);
+        });
+        let node = ["3000/tcp: process 'node' (PID 42)"];
+        let mut search = Search::new(&computer, vec![PortRange::ALL], Mode::Auto);
+        for _ in 0..3 {
+            let found = search.look().unwrap();
+            assert_eq!(
+                found.listeners.iter().map(describe).collect::<Vec<_>>(),
+                node
+            );
+        }
+        assert_eq!(computer.questions_to_docker(), 1);
+        assert_eq!(find(&computer, Mode::Process), node);
+        assert_eq!(computer.questions_to_docker(), 1);
+
+        let mut search = Search::new(&computer, vec![PortRange::ALL], Mode::Container);
+        let error = search.look().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn sockets_are_not_needed_for_containers() {
+        let computer = Computer::new(|now| {
+            now.publish("web", [tcp(8080)]);
+            now.break_sockets(ErrorKind::NotFound);
+        });
+        assert_eq!(
+            find(&computer, Mode::Container),
+            ["8080/tcp: container 'web'"]
+        );
+        for mode in [Mode::Auto, Mode::Process] {
+            let mut search = Search::new(&computer, vec![PortRange::ALL], mode);
+            assert_eq!(search.look().unwrap_err().kind(), ErrorKind::NotFound);
+        }
+    }
+}

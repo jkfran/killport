@@ -1,0 +1,338 @@
+//! What killport needs from the computer that it runs on.
+
+#[cfg_attr(not(feature = "containers"), path = "system/no_docker.rs")]
+mod docker;
+#[cfg(test)]
+pub(crate) mod fake;
+#[cfg_attr(target_os = "linux", path = "system/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "system/macos.rs")]
+#[cfg_attr(windows, path = "system/windows.rs")]
+mod platform;
+#[cfg(unix)]
+mod unix;
+
+use crate::Signal;
+use std::fmt;
+use std::io;
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub(crate) use platform::command_line;
+
+/// How data is sent to a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Protocol {
+    /// Nearly all servers use it.
+    Tcp,
+    /// It's used for DNS and video calls, for example.
+    Udp,
+    /// killport only finds it for containers.
+    Sctp,
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+            Protocol::Sctp => "sctp",
+        })
+    }
+}
+
+/// A native process.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Process {
+    /// The process ID.
+    pub pid: u32,
+    /// The file name of the program, such as `node`.
+    pub name: String,
+    /// When it was started. The unit depends on the system. It's 0 if the system doesn't
+    /// tell, which only happens on Windows.
+    started: u64,
+    role: Role,
+}
+
+impl Process {
+    /// Whether both are the same process. Process IDs aren't enough to know that, because
+    /// they are used again. Neither are names, because a process can run another program.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.started == other.started
+    }
+
+    pub(crate) fn role(&self) -> Role {
+        self.role
+    }
+}
+
+/// What a process does for others, which can be a reason to leave it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum Role {
+    /// Nothing special.
+    #[default]
+    Program,
+    /// It's launchd, systemd, or a part of Windows. It can listen on a port for a service
+    /// that only starts when it's needed. A signal can make it restart the computer, or end
+    /// everything that a user runs.
+    System,
+    /// Containers or virtual machines depend on it, because it runs them or forwards their
+    /// ports.
+    ContainerRuntime,
+    /// It's a docker-proxy, which forwards one port to one Docker container.
+    DockerProxy,
+}
+
+/// A container.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Container {
+    /// The ID that it got from Docker, or whatever runs it.
+    pub id: String,
+    /// The name.
+    pub name: String,
+}
+
+/// Who has a socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Process(Process),
+    /// The system says that the socket exists, but not which process has it.
+    Hidden {
+        user: Option<String>,
+        /// Whether that would be different with more permissions.
+        needs_permission: bool,
+    },
+}
+
+/// A socket that listens on a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Socket {
+    pub port: u16,
+    pub protocol: Protocol,
+    pub owner: Owner,
+}
+
+/// A container, and the ports of this computer that lead to it.
+#[derive(Debug, Clone)]
+pub(crate) struct PublishedContainer {
+    pub container: Container,
+    pub ports: Vec<PublishedPort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PublishedPort {
+    pub address: String,
+    pub port: u16,
+    pub protocol: Protocol,
+}
+
+/// A computer that killport can use. The tests have their own.
+pub(crate) trait System {
+    /// Finds the sockets that listen on the wanted ports.
+    ///
+    /// Client sockets are left out. Their port is just a number that the system picked for
+    /// an outgoing connection, so it would lead to an unrelated program.
+    fn find_sockets(&self, is_wanted: &dyn Fn(u16) -> bool) -> io::Result<Vec<Socket>>;
+
+    /// Lists the containers that are running. There are none without a container runtime.
+    /// It's an error if there is one that can't be used.
+    fn list_containers(&self) -> io::Result<Vec<PublishedContainer>>;
+
+    /// Sends `signal` to a process. It's fine if the process is already gone.
+    fn signal_process(&self, process: &Process, signal: Signal) -> io::Result<()>;
+
+    /// Sends `signal` to a container, or else the one that the container is set up to stop
+    /// with. It's fine if the container is already gone.
+    fn signal_container(&self, container: &Container, signal: Option<Signal>) -> io::Result<()>;
+
+    /// Whether the process is still running.
+    fn is_process_running(&self, process: &Process) -> bool;
+
+    /// Whether the container is still running.
+    fn is_container_running(&self, container: &Container) -> io::Result<bool>;
+
+    fn now(&self) -> Instant;
+
+    fn sleep(&self, duration: Duration);
+}
+
+/// The computer that killport really runs on.
+pub(crate) struct RealSystem {
+    docker: docker::Docker,
+}
+
+impl RealSystem {
+    pub fn new() -> io::Result<Self> {
+        let docker = docker::Docker::new()?;
+        Ok(Self { docker })
+    }
+}
+
+impl System for RealSystem {
+    fn find_sockets(&self, is_wanted: &dyn Fn(u16) -> bool) -> io::Result<Vec<Socket>> {
+        platform::find_sockets(is_wanted)
+    }
+
+    fn list_containers(&self) -> io::Result<Vec<PublishedContainer>> {
+        self.docker.list()
+    }
+
+    fn signal_process(&self, process: &Process, signal: Signal) -> io::Result<()> {
+        platform::signal(process, signal)
+    }
+
+    fn signal_container(&self, container: &Container, signal: Option<Signal>) -> io::Result<()> {
+        self.docker.signal(container, signal)
+    }
+
+    fn is_process_running(&self, process: &Process) -> bool {
+        platform::is_running(process)
+    }
+
+    fn is_container_running(&self, container: &Container) -> io::Result<bool> {
+        self.docker.is_running(container)
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+/// Finds out what a program does for others, going by its file name.
+///
+/// All systems use the same list, because the names of other systems do no harm.
+fn role_of_program(name: &str) -> Role {
+    let name = name.to_ascii_lowercase();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "launchd" | "systemd" => Role::System,
+        "docker-proxy" => Role::DockerProxy,
+        // Docker
+        "containerd" | "dockerd" | "rootlesskit" | "vpnkit" | "vpnkit-bridge" => {
+            Role::ContainerRuntime
+        }
+        // Podman and CRI-O
+        "aardvark-dns" | "conmon" | "conmonrs" | "crio" | "gvproxy" | "pasta" | "pasta.avx2"
+        | "passt" | "passt.avx2" | "rootlessport" | "slirp4netns" => Role::ContainerRuntime,
+        // Lima, which Colima uses, Rancher Desktop, and the Windows Subsystem for Linux
+        "host-switch" | "limactl" | "wslrelay" => Role::ContainerRuntime,
+        // Docker Desktop and OrbStack consist of several programs.
+        name if name.starts_with("com.docker.") || name.starts_with("orbstack") => {
+            Role::ContainerRuntime
+        }
+        _ => Role::Program,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+
+    /// Returns how often this process is found on a port. Other programs can use the same port
+    /// with other addresses.
+    fn count_sockets(address: SocketAddr, protocol: Protocol) -> usize {
+        let sockets = platform::find_sockets(&|port| port == address.port()).unwrap();
+        let is_mine = |socket: &&Socket| match &socket.owner {
+            Owner::Process(process) => process.pid == std::process::id(),
+            Owner::Hidden { .. } => false,
+        };
+        let mine = sockets.iter().filter(is_mine);
+        mine.filter(|socket| socket.protocol == protocol).count()
+    }
+
+    #[test]
+    fn servers_are_found_but_not_clients() {
+        for address in ["127.0.0.1:0", "[::1]:0", "0.0.0.0:0", "[::]:0"] {
+            let server = TcpListener::bind(address).unwrap();
+            let server_address = server.local_addr().unwrap();
+            assert_eq!(count_sockets(server_address, Protocol::Tcp), 1);
+
+            let udp_server = UdpSocket::bind(address).unwrap();
+            let udp_server_address = udp_server.local_addr().unwrap();
+            assert_eq!(count_sockets(udp_server_address, Protocol::Udp), 1);
+
+            if server_address.ip().is_unspecified() {
+                continue;
+            }
+            let client = TcpStream::connect(server_address).unwrap();
+            let client_address = client.local_addr().unwrap();
+            assert_eq!(count_sockets(client_address, Protocol::Tcp), 0);
+            // The connection doesn't count for the server, either.
+            assert_eq!(count_sockets(server_address, Protocol::Tcp), 1);
+
+            // Windows doesn't tell whether a UDP socket is connected.
+            #[cfg(unix)]
+            {
+                let client = UdpSocket::bind(address).unwrap();
+                client.connect(udp_server_address).unwrap();
+                let client_address = client.local_addr().unwrap();
+                assert_eq!(count_sockets(client_address, Protocol::Udp), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_counts_once() {
+        let ipv4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = ipv4.local_addr().unwrap();
+        // This can only fail if another program has just taken the port.
+        let _ipv6 = TcpListener::bind(("::1", address.port()));
+        assert_eq!(count_sockets(address, Protocol::Tcp), 1);
+    }
+
+    #[test]
+    fn this_process_is_described() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let sockets = platform::find_sockets(&|other| other == port).unwrap();
+        let process = sockets.iter().find_map(|socket| match &socket.owner {
+            Owner::Process(process) if process.pid == std::process::id() => Some(process),
+            _ => None,
+        });
+        let process = process.unwrap();
+        let program = std::env::current_exe().unwrap();
+        let program = program.file_name().unwrap().to_string_lossy();
+        assert_eq!(process.name, program);
+        assert_eq!(process.role, Role::Program);
+        assert!(platform::is_running(process));
+
+        let command = command_line(process.pid).unwrap();
+        assert!(command.contains(&*program), "{command}");
+    }
+
+    #[test]
+    fn the_role_depends_on_the_name() {
+        for name in [
+            "dockerd",
+            "com.docker.backend",
+            "com.docker.backend.exe",
+            "OrbStack Helper",
+            "rootlessport",
+            "pasta.avx2",
+            "conmon",
+            "wslrelay.exe",
+            "limactl",
+        ] {
+            assert_eq!(role_of_program(name), Role::ContainerRuntime, "{name}");
+        }
+        assert_eq!(role_of_program("docker-proxy"), Role::DockerProxy);
+        assert_eq!(role_of_program("launchd"), Role::System);
+        assert_eq!(role_of_program("systemd"), Role::System);
+        for name in [
+            "docker-registry",
+            "dockerd-exporter",
+            "pasta-shop",
+            "systemd-resolved",
+            "ssh",
+            "node",
+            "",
+        ] {
+            assert_eq!(role_of_program(name), Role::Program, "{name}");
+        }
+    }
+}

@@ -1,0 +1,449 @@
+//! Shows the results.
+
+use killport::{
+    KillError, KillResult, Listener, Mode, Outcome, PortRange, Refusal, Service, Signal,
+};
+
+use log::{error, warn};
+use serde::Serialize;
+use std::io::{self, ErrorKind, Write};
+
+/// What killport found on a port, and what happened to it. The fields are the ones that the
+/// JSON output has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    port: u16,
+    protocols: Vec<String>,
+    r#type: &'static str,
+    name: Option<String>,
+    pid: Option<u32>,
+    status: Status,
+    error: Option<String>,
+    /// How the text output calls it.
+    #[serde(skip)]
+    service: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Listening,
+    WouldKill,
+    WouldSignal,
+    Killed,
+    Signaled,
+    StoppedListening,
+    Failed,
+}
+
+impl Entry {
+    /// Something that is only listed.
+    pub fn listed(listener: Listener) -> Self {
+        let (r#type, name, pid) = match &listener.service {
+            Service::Process(process) => ("process", Some(process.name.clone()), Some(process.pid)),
+            Service::Container(container) => ("container", Some(container.name.clone()), None),
+            _ => ("process", None, None),
+        };
+        Self {
+            port: listener.port,
+            protocols: listener.protocols.iter().map(ToString::to_string).collect(),
+            r#type,
+            name,
+            pid,
+            status: Status::Listening,
+            error: None,
+            service: listener.service.to_string(),
+        }
+    }
+
+    /// Something that would get a signal if this wasn't a dry run. Without a signal, it would
+    /// be killed gracefully.
+    pub fn planned(listener: Listener, signal: Option<Signal>) -> Self {
+        let status = match signal {
+            Some(signal) if !signal.ends_program() => Status::WouldSignal,
+            _ => Status::WouldKill,
+        };
+        let result = match listener.refusal {
+            Some(refusal) => Err(KillError::Refused(refusal)),
+            None => Ok(status),
+        };
+        Self::with_result(listener, result)
+    }
+
+    /// Something that killport has tried to kill.
+    pub fn done(
+        KillResult {
+            listener, result, ..
+        }: KillResult,
+    ) -> Self {
+        let result = result.map(|outcome| match outcome {
+            Outcome::StoppedListening => Status::StoppedListening,
+            Outcome::Signaled => Status::Signaled,
+            _ => Status::Killed,
+        });
+        Self::with_result(listener, result)
+    }
+
+    fn with_result(listener: Listener, result: Result<Status, KillError>) -> Self {
+        let mut entry = Self::listed(listener);
+        match result {
+            Ok(status) => entry.status = status,
+            Err(e) => {
+                entry.status = Status::Failed;
+                entry.error = Some(explain(&entry.service, entry.pid, &e));
+            }
+        }
+        entry
+    }
+
+    /// Whether this went wrong.
+    pub fn is_failed(&self) -> bool {
+        self.status == Status::Failed
+    }
+
+    fn describe(&self, signal: Signal) -> String {
+        let Self { service, port, .. } = self;
+        match self.status {
+            Status::Listening => format!("Found {service} listening on port {port}"),
+            Status::WouldKill => format!("Would kill {service} listening on port {port}"),
+            Status::WouldSignal => {
+                format!("Would send {signal} to {service} listening on port {port}")
+            }
+            Status::Killed => format!("Successfully killed {service} listening on port {port}"),
+            Status::Signaled => format!("Sent {signal} to {service} listening on port {port}"),
+            Status::StoppedListening => {
+                format!("Stopped {service} from listening on port {port}, but it's still running")
+            }
+            Status::Failed => {
+                let error = self.error.as_deref().unwrap_or_default();
+                format!("Port {port}: {error}")
+            }
+        }
+    }
+}
+
+/// Explains to the user why something still uses a port, and what to do about it.
+fn explain(service: &str, pid: Option<u32>, error: &KillError) -> String {
+    match error {
+        KillError::Refused(Refusal::NoPermission) => {
+            add_hint(ErrorKind::PermissionDenied, &format!("In use by {service}"))
+        }
+        KillError::Refused(Refusal::Unknown) if cfg!(windows) => format!(
+            "In use by {service}. The one that opened the port has ended, but it has probably \
+             started another one that still uses it"
+        ),
+        KillError::Refused(Refusal::Unknown) => format!(
+            "In use by {service}, which killport can't see. \
+             It can be a part of the kernel, or run in a container"
+        ),
+        KillError::Refused(Refusal::System) if cfg!(windows) => format!(
+            "In use by {service}, which is a part of Windows. \
+             If it's a website, stop it in IIS or in the program that runs it"
+        ),
+        KillError::Refused(Refusal::System) if cfg!(target_os = "macos") => format!(
+            "In use by {service}, which starts a service when it's needed. \
+             Turn off the service instead, in System Settings or with launchctl"
+        ),
+        KillError::Refused(Refusal::System) => {
+            let user = if pid == Some(1) { "" } else { " --user" };
+            format!(
+                "In use by {service}, which starts a service when it's needed. \
+                 Stop its socket unit instead, which 'systemctl{user} list-sockets' shows"
+            )
+        }
+        KillError::Refused(Refusal::ContainerRuntime) => format!(
+            "In use by {service}, which containers or virtual machines depend on. \
+             Use --mode process to kill it anyway"
+        ),
+        KillError::Refused(Refusal::SharedNetwork) => format!(
+            "In use by {service}, or by another container that shares its network. \
+             killport can't tell which one it is, so stop them yourself"
+        ),
+        KillError::Failed { kind, message } => {
+            add_hint(*kind, &format!("Failed to kill {service}: {message}"))
+        }
+        KillError::StillRunning { signal, .. } => {
+            let hint = if *signal == Signal::KILL {
+                ""
+            } else {
+                ", or --graceful to kill it then"
+            };
+            format!("Failed to kill {service}: {error}. Use --timeout to wait longer{hint}")
+        }
+        KillError::InUseAgain => format!(
+            "In use again, by {service}. Something probably starts it whenever it ends, \
+             so stop that instead"
+        ),
+        _ => format!("In use by {service}: {error}"),
+    }
+}
+
+/// Adds what to do if something isn't allowed.
+pub fn add_hint(kind: ErrorKind, message: &str) -> String {
+    #[cfg(unix)]
+    let is_admin = nix::unistd::Uid::effective().is_root();
+    #[cfg(windows)]
+    let is_admin = false;
+    let hint = match kind {
+        ErrorKind::PermissionDenied if cfg!(windows) => ". Try again as Administrator",
+        ErrorKind::PermissionDenied if !is_admin => ". Try again with sudo",
+        _ => "",
+    };
+    format!("{message}{hint}")
+}
+
+/// Replaces characters that can do something to the terminal. They can be in the names of
+/// programs.
+pub fn printable(text: &str) -> String {
+    let replace = |c: char| match c {
+        '\n' | '\r' | '\t' => ' ',
+        c if c.is_control() => char::REPLACEMENT_CHARACTER,
+        c => c,
+    };
+    text.chars().map(replace).collect()
+}
+
+/// Whether anything was found on `ports`.
+pub fn is_used(ports: PortRange, entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| ports.contains(entry.port))
+}
+
+/// Returns the message for ports that nothing uses.
+fn not_found(ports: PortRange, mode: Mode) -> String {
+    let service = match mode {
+        Mode::Auto => "service",
+        Mode::Process => "process",
+        Mode::Container => "container",
+    };
+    let word = if ports.count() == 1 { "port" } else { "ports" };
+    format!("No {service} found using {word} {ports}")
+}
+
+/// Prints one line for each entry, in the order in which the user has asked for the ports.
+/// `signal` is the one that they got, unless they were killed gracefully.
+pub fn print_text(entries: &[Entry], ports: &[PortRange], mode: Mode, signal: Signal) {
+    for (i, range) in ports.iter().enumerate() {
+        let is_done = |port| ports[..i].iter().any(|earlier| earlier.contains(port));
+        for entry in entries
+            .iter()
+            .filter(|e| range.contains(e.port) && !is_done(e.port))
+        {
+            if entry.is_failed() {
+                error!("{}", entry.describe(signal));
+            } else {
+                println!("{}", printable(&entry.describe(signal)));
+            }
+        }
+        if !is_used(*range, entries) && !ports[..i].contains(range) {
+            println!("{}", not_found(*range, mode));
+        }
+    }
+}
+
+/// Prints a table with all entries.
+pub fn print_table(entries: &[Entry], ports: &[PortRange], mode: Mode) {
+    if !entries.is_empty() {
+        println!(
+            "{}",
+            table_line(["PORT", "PROTOCOL", "TYPE", "PID", "NAME"])
+        );
+    }
+    for entry in entries {
+        let name = entry
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("({})", entry.service));
+        println!(
+            "{}",
+            table_line([
+                &entry.port.to_string(),
+                &entry.protocols.join(","),
+                entry.r#type,
+                &entry.pid.map_or("-".to_string(), |pid| pid.to_string()),
+                &printable(&name),
+            ])
+        );
+    }
+    // This isn't a part of the table, so it's a message.
+    for range in ports.iter().filter(|range| !is_used(**range, entries)) {
+        warn!("{}", not_found(*range, mode));
+    }
+}
+
+fn table_line([port, protocol, r#type, pid, name]: [&str; 5]) -> String {
+    format!("{port:<5}  {protocol:<8}  {type:<9}  {pid:<7}  {name}")
+}
+
+/// Prints all entries as a JSON array.
+pub fn print_json(entries: &[Entry]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, entries)?;
+    writeln!(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn entry(status: Status) -> Entry {
+        Entry {
+            port: 3000,
+            protocols: vec!["tcp".to_string(), "udp".to_string()],
+            r#type: "process",
+            name: Some("node".to_string()),
+            pid: Some(42),
+            status,
+            error: None,
+            service: "process 'node' (PID 42)".to_string(),
+        }
+    }
+
+    #[test]
+    fn results_are_described() {
+        for (status, expected) in [
+            (
+                Status::WouldKill,
+                "Would kill process 'node' (PID 42) listening on port 3000",
+            ),
+            (
+                Status::WouldSignal,
+                "Would send SIGHUP to process 'node' (PID 42) listening on port 3000",
+            ),
+            (
+                Status::Killed,
+                "Successfully killed process 'node' (PID 42) listening on port 3000",
+            ),
+            (
+                Status::Signaled,
+                "Sent SIGHUP to process 'node' (PID 42) listening on port 3000",
+            ),
+            (
+                Status::StoppedListening,
+                "Stopped process 'node' (PID 42) from listening on port 3000, \
+                 but it's still running",
+            ),
+        ] {
+            assert_eq!(entry(status).describe(Signal::HUP), expected);
+        }
+        let failed = Entry {
+            error: Some("In use".to_string()),
+            ..entry(Status::Failed)
+        };
+        assert_eq!(failed.describe(Signal::KILL), "Port 3000: In use");
+    }
+
+    #[test]
+    fn errors_say_what_to_do() {
+        let explain = |error: KillError| explain("process 'node' (PID 42)", Some(42), &error);
+        let still_running = |signal| {
+            explain(KillError::StillRunning {
+                signal,
+                waited: Duration::from_millis(1500),
+            })
+        };
+        assert_eq!(
+            still_running(Signal::TERM),
+            "Failed to kill process 'node' (PID 42): it's still running 1.5 seconds after it \
+             got a SIGTERM. Use --timeout to wait longer, or --graceful to kill it then"
+        );
+        assert_eq!(
+            still_running(Signal::KILL),
+            "Failed to kill process 'node' (PID 42): it's still running 1.5 seconds after it \
+             got a SIGKILL. Use --timeout to wait longer"
+        );
+        assert_eq!(
+            explain(KillError::InUseAgain),
+            "In use again, by process 'node' (PID 42). Something probably starts it whenever \
+             it ends, so stop that instead"
+        );
+        assert_eq!(
+            explain(KillError::Refused(Refusal::ContainerRuntime)),
+            "In use by process 'node' (PID 42), which containers or virtual machines depend \
+             on. Use --mode process to kill it anyway"
+        );
+        let failed = explain(KillError::Failed {
+            kind: ErrorKind::Other,
+            message: "No idea".to_string(),
+        });
+        assert_eq!(failed, "Failed to kill process 'node' (PID 42): No idea");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_of_a_user_is_different() {
+        let explain = |pid| {
+            let error = KillError::Refused(Refusal::System);
+            explain("process 'systemd'", Some(pid), &error)
+        };
+        assert!(explain(1).contains("'systemctl list-sockets'"));
+        assert!(explain(1234).contains("'systemctl --user list-sockets'"));
+    }
+
+    #[test]
+    fn unused_ports_are_mentioned() {
+        assert_eq!(
+            not_found(3000.into(), Mode::Auto),
+            "No service found using port 3000"
+        );
+        assert_eq!(
+            not_found((3000..=3010).into(), Mode::Process),
+            "No process found using ports 3000-3010"
+        );
+        assert_eq!(
+            not_found(80.into(), Mode::Container),
+            "No container found using port 80"
+        );
+        let entries = [entry(Status::Killed)];
+        assert!(is_used(3000.into(), &entries));
+        assert!(is_used((2000..=4000).into(), &entries));
+        assert!(!is_used(3001.into(), &entries));
+    }
+
+    #[test]
+    fn names_can_not_change_the_terminal() {
+        assert_eq!(printable("a\x1b[31mb\u{9b}c"), "a\u{fffd}[31mb\u{fffd}c");
+        assert_eq!(printable("sh -c 'a\n\tb'"), "sh -c 'a  b'");
+        assert_eq!(printable("Größe"), "Größe");
+    }
+
+    #[test]
+    fn json_always_has_all_fields() {
+        let entries = [
+            entry(Status::StoppedListening),
+            Entry {
+                protocols: vec!["tcp".to_string()],
+                name: None,
+                pid: None,
+                error: Some("In use".to_string()),
+                ..entry(Status::Failed)
+            },
+        ];
+        let expected = r#"[
+  {
+    "port": 3000,
+    "protocols": [
+      "tcp",
+      "udp"
+    ],
+    "type": "process",
+    "name": "node",
+    "pid": 42,
+    "status": "stopped_listening",
+    "error": null
+  },
+  {
+    "port": 3000,
+    "protocols": [
+      "tcp"
+    ],
+    "type": "process",
+    "name": null,
+    "pid": null,
+    "status": "failed",
+    "error": "In use"
+  }
+]"#;
+        assert_eq!(serde_json::to_string_pretty(&entries).unwrap(), expected);
+    }
+}

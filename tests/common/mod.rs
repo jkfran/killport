@@ -1,0 +1,352 @@
+//! What the tests have in common.
+#![allow(dead_code)] // No test uses everything.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::net::{TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+use tempfile::TempDir;
+
+/// What killport has printed, and its exit code.
+#[derive(Debug)]
+pub struct Output {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    #[track_caller]
+    pub fn assert(&self, code: i32, stdout: &str, stderr: &str) {
+        assert_eq!(self.stderr, stderr);
+        assert_eq!(self.stdout, stdout);
+        assert_eq!(self.code, Some(code));
+    }
+}
+
+/// Runs killport with these arguments, which are separated by spaces.
+pub fn killport(arguments: impl ToString) -> Output {
+    killport_with(arguments, |_| {})
+}
+
+/// Runs killport, after changing how it's started.
+pub fn killport_with(arguments: impl ToString, change: impl FnOnce(&mut Command)) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_killport"));
+    command.args(arguments.to_string().split_whitespace());
+    change(&mut command);
+    output_of(&mut command)
+}
+
+/// Runs a program.
+pub fn output_of(command: &mut Command) -> Output {
+    let command = command.stdin(Stdio::null());
+    let child = spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()));
+    let output = child.wait_with_output().unwrap();
+    Output {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+/// Makes sure that no program is started while a socket is being opened.
+///
+/// On macOS, that program could inherit the socket, because it takes two steps to open one
+/// that can't be inherited. The program would then use the port of another test.
+pub fn lock_sockets() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn spawn(command: &mut Command) -> Child {
+    let _lock = lock_sockets();
+    let child = command.spawn();
+    child.unwrap_or_else(|e| panic!("Can't start {command:?}: {e}"))
+}
+
+/// Returns a port that nothing uses, with any protocol or address.
+///
+/// The tests kill whatever uses it. That's why it's none of the ports that the system gives to
+/// programs that don't ask for a specific one, such as browsers.
+pub fn free_port() -> u16 {
+    free_ports(1)
+}
+
+/// Returns the first of several consecutive ports that nothing uses.
+pub fn free_ports(count: u16) -> u16 {
+    static USED: AtomicU16 = AtomicU16::new(0);
+    // Several test programs can run at the same time.
+    let start = std::process::id() as u16 % 1000 * 10;
+    loop {
+        let port = 20_000 + (start + USED.fetch_add(count, Ordering::Relaxed)) % 10_000;
+        if (port..port + count).all(is_free) {
+            return port;
+        }
+    }
+}
+
+fn is_free(port: u16) -> bool {
+    // Other errors just mean that IPv6 is turned off.
+    let is_taken = |error: io::Error| {
+        matches!(
+            error.kind(),
+            ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+        )
+    };
+    let _lock = lock_sockets();
+    ["127.0.0.1", "0.0.0.0", "::1", "::"].iter().all(|address| {
+        let tcp = TcpListener::bind((*address, port)).map(drop);
+        let udp = UdpSocket::bind((*address, port)).map(drop);
+        !tcp.is_err_and(is_taken) && !udp.is_err_and(is_taken)
+    })
+}
+
+/// A program that listens on ports. It ends when it's dropped, and also if the test crashes.
+///
+/// It's a copy of the test program itself, so that there is no need to compile another one.
+pub struct Server {
+    child: Child,
+    name: String,
+    _folder: Option<TempDir>,
+}
+
+/// How to start a [`Server`].
+#[derive(Default)]
+pub struct ServerOptions<'a> {
+    /// The sockets, such as "tcp 127.0.0.1:3000".
+    pub sockets: &'a [String],
+    /// What is special about it. See [`server`].
+    pub behavior: &'a str,
+    /// The file name of the program.
+    pub name: Option<&'a str>,
+    /// The title that the program gives itself.
+    pub title: Option<&'a str>,
+    /// The program that starts it, such as sudo.
+    pub with: &'a [&'a str],
+}
+
+impl Server {
+    /// Starts a server on some TCP ports.
+    pub fn start<const N: usize>(ports: [u16; N]) -> Self {
+        Self::with_behavior("", ports)
+    }
+
+    /// Starts a server on some TCP ports. See [`server`] for what `behavior` can be.
+    pub fn with_behavior<const N: usize>(behavior: &str, ports: [u16; N]) -> Self {
+        Self::with_options(ServerOptions {
+            sockets: &ports.map(|port| format!("tcp 127.0.0.1:{port}")),
+            behavior,
+            ..Default::default()
+        })
+    }
+
+    pub fn with_options(options: ServerOptions) -> Self {
+        let mut program = std::env::current_exe().unwrap();
+        let mut folder = None;
+        if let Some(name) = options.name {
+            let new_folder = tempfile::tempdir().unwrap();
+            let copy = new_folder.path().join(name);
+            fs::copy(program, &copy).unwrap();
+            program = copy;
+            folder = Some(new_folder);
+        }
+        let name = program.file_name().unwrap().to_string_lossy().into_owned();
+
+        let variables = [
+            format!("SERVER_SOCKETS={}", options.sockets.join(",")),
+            format!("SERVER_BEHAVIOR={}", options.behavior),
+        ];
+        let mut command = match options.with {
+            [] => Command::new(&program),
+            [with, arguments @ ..] => {
+                // sudo doesn't pass on the variables of its own environment.
+                let mut command = Command::new(with);
+                command.args(arguments).arg("env").args(&variables);
+                command.arg(&program);
+                command
+            }
+        };
+        #[cfg(unix)]
+        if let Some(title) = options.title {
+            std::os::unix::process::CommandExt::arg0(&mut command, title);
+        }
+        command
+            .args(["common::server", "--exact", "--ignored", "--nocapture"])
+            .envs(
+                variables
+                    .iter()
+                    .filter_map(|variable| variable.split_once('=')),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = spawn(&mut command);
+        wait_until_ready(&mut child);
+        Self {
+            child,
+            name,
+            _folder: folder,
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns what killport calls it.
+    pub fn service(&self) -> String {
+        format!("process '{}' (PID {})", self.name, self.pid())
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // It ends when this closes, which matters if it runs as another user.
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_until_ready(child: &mut Child) {
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut lines = stdout.lines().map(Result::unwrap);
+    // The rest is what tests usually print.
+    assert!(
+        lines.any(|line| line.ends_with(READY)),
+        "The server didn't start"
+    );
+}
+
+const READY: &str = "The server is ready";
+
+/// The program that [`Server`] starts.
+#[test]
+#[ignore = "this isn't a test, but a program that the tests start"]
+fn server() {
+    let Ok(sockets) = std::env::var("SERVER_SOCKETS") else {
+        return;
+    };
+    thread::spawn(|| {
+        // The test has ended.
+        let _ = io::stdin().read_to_end(&mut vec![]);
+        std::process::exit(0);
+    });
+
+    let behavior = std::env::var("SERVER_BEHAVIOR").unwrap();
+    prepare(&behavior);
+    let mut open: Vec<_> = sockets.split(',').map(open_socket).collect();
+    println!("{READY}");
+
+    while !GOT_SIGNAL.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    match behavior.as_str() {
+        "exits a second after SIGTERM" => thread::sleep(Duration::from_secs(1)),
+        "only closes its ports on SIGTERM" => {
+            open.clear();
+            loop {
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+        "starts another one on SIGTERM" => {
+            open.clear();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(std::env::args_os().skip(1));
+            command.env("SERVER_BEHAVIOR", "").stdout(Stdio::piped());
+            wait_until_ready(&mut spawn(&mut command));
+        }
+        "reloads on SIGHUP" => loop {
+            thread::sleep(Duration::from_secs(1));
+        },
+        _ => {}
+    }
+    std::process::exit(0);
+}
+
+static GOT_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn prepare(behavior: &str) {
+    use nix::libc::{SIG_DFL, SIG_IGN, SIGHUP, SIGINT, SIGTERM, c_int, signal};
+
+    extern "C" fn on_signal(_: c_int) {
+        GOT_SIGNAL.store(true, Ordering::SeqCst);
+    }
+    let handler = on_signal as extern "C" fn(c_int) as usize;
+    let (number, action) = match behavior {
+        "ignores SIGTERM" => (SIGTERM, SIG_IGN),
+        "reloads on SIGHUP" => (SIGHUP, handler),
+        "" | "hides its sockets" | "has an ssh.sock" => (SIGTERM, SIG_DFL),
+        _ => (SIGTERM, handler),
+    };
+    // SAFETY: the handler only does what is allowed in one.
+    unsafe {
+        signal(number, action);
+        // Programs that a shell runs in the background ignore this one.
+        signal(SIGINT, SIG_DFL);
+    }
+
+    if behavior == "has an ssh.sock" {
+        // It has the same name as the one that controls an SSH connection of Lima.
+        let folder = std::env::current_exe().unwrap();
+        let path = folder.with_file_name("ssh.sock.1234567890123456");
+        std::mem::forget(std::os::unix::net::UnixListener::bind(path).unwrap());
+    }
+    #[cfg(target_os = "linux")]
+    if behavior == "hides its sockets" {
+        // Only root can see them after this.
+        // SAFETY: it only changes this setting.
+        unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, 0) };
+    }
+}
+
+#[cfg(windows)]
+fn prepare(_behavior: &str) {}
+
+/// Opens a socket such as "tcp 127.0.0.1:3000". It's closed when the result is dropped.
+fn open_socket(description: &str) -> Box<dyn std::any::Any> {
+    match description.split_once(' ').unwrap() {
+        ("tcp", address) => Box::new(TcpListener::bind(address).unwrap()),
+        ("udp", address) => Box::new(UdpSocket::bind(address).unwrap()),
+        _ => panic!("Unknown kind of socket: {description}"),
+    }
+}
+
+/// Creates settings for Docker whose current context points to `host`, or doesn't exist.
+/// Returns the folder for the `DOCKER_CONFIG` variable.
+pub fn docker_config(folder: &Path, name: &str, host: Option<&str>) -> PathBuf {
+    // Docker finds a context by the SHA-256 of its name, but bollard looks at all of them.
+    let config = folder.join(name);
+    let context = config.join("contexts").join("meta").join(name);
+    fs::create_dir_all(&context).unwrap();
+    let settings = format!(r#"{{"currentContext": "{name}"}}"#);
+    fs::write(config.join("config.json"), settings).unwrap();
+    if let Some(host) = host {
+        let endpoints = format!(r#"{{"docker": {{"Host": "{host}"}}}}"#);
+        let description = format!(r#"{{"Name": "{name}", "Endpoints": {endpoints}}}"#);
+        fs::write(context.join("meta.json"), description).unwrap();
+    }
+    config
+}
+
+/// Makes killport use the Docker of a context, no matter what the tests use.
+pub fn use_docker_config(command: &mut Command, config: impl Into<OsString>) {
+    command
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT");
+    command.env("DOCKER_CONFIG", config.into());
+}
