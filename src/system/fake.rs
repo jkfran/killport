@@ -44,6 +44,7 @@ pub(crate) struct State {
     questions_to_docker: usize,
     is_podman: bool,
     docker_error: Option<ErrorKind>,
+    details_error: Option<ErrorKind>,
     socket_error: Option<ErrorKind>,
 }
 
@@ -152,6 +153,11 @@ impl State {
         self.docker_error = Some(error);
     }
 
+    /// Makes Docker fail when it's asked for the details of containers.
+    pub fn break_details(&mut self, error: ErrorKind) {
+        self.details_error = Some(error);
+    }
+
     pub fn break_sockets(&mut self, error: ErrorKind) {
         self.socket_error = Some(error);
     }
@@ -217,22 +223,28 @@ impl System for Computer {
         let mut containers = state.containers.clone();
         if state.is_podman {
             for PublishedContainer { ports, .. } in &mut containers {
-                let numbers: Vec<u16> = ports.iter().map(|port| port.port).collect();
-                ports.retain(|port| !numbers.contains(&(port.port - 1)));
+                let all = ports.clone();
+                ports.retain(|port| {
+                    let mut others = all.iter();
+                    !others.any(|p| (p.port + 1, p.protocol) == (port.port, port.protocol))
+                });
             }
         }
         Ok(containers)
     }
 
-    fn complete_ports(&self, containers: &mut [PublishedContainer]) {
-        if self.ask_docker().is_ok() {
-            let state = self.state.borrow();
-            for published in containers {
-                let mut known = state.containers.iter();
-                let known = known.find(|known| known.container == published.container);
-                published.ports = known.unwrap().ports.clone();
-            }
+    fn complete_ports(&self, containers: &mut [PublishedContainer]) -> Result<()> {
+        self.ask_docker()?;
+        let state = self.state.borrow();
+        if let Some(error) = state.details_error {
+            return Err(error.into());
         }
+        for published in containers {
+            let mut known = state.containers.iter();
+            let known = known.find(|known| known.container == published.container);
+            published.ports = known.unwrap().ports.clone();
+        }
+        Ok(())
     }
 
     fn signal_process(&self, process: &Process, signal: Signal) -> Result<()> {

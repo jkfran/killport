@@ -141,8 +141,8 @@ pub(crate) trait System {
     /// It's an error if there is one that can't be used.
     fn list_containers(&self) -> io::Result<Vec<PublishedContainer>>;
 
-    /// Adds the ports that are missing in the list of containers.
-    fn complete_ports(&self, containers: &mut [PublishedContainer]);
+    /// Adds the ports that are missing in the list of containers. Only Podman leaves some out.
+    fn complete_ports(&self, containers: &mut [PublishedContainer]) -> io::Result<()>;
 
     /// Sends `signal` to a process. It's fine if the process is already gone.
     fn signal_process(&self, process: &Process, signal: Signal) -> io::Result<()>;
@@ -181,8 +181,8 @@ impl System for RealSystem {
         docker::list()
     }
 
-    fn complete_ports(&self, containers: &mut [PublishedContainer]) {
-        docker::complete_ports(containers);
+    fn complete_ports(&self, containers: &mut [PublishedContainer]) -> io::Result<()> {
+        docker::complete_ports(containers)
     }
 
     fn signal_process(&self, process: &Process, signal: Signal) -> io::Result<()> {

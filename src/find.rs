@@ -132,27 +132,52 @@ impl<'a, S: System> Search<'a, S> {
             }
             sockets => sockets?,
         };
-        let mut containers = self.list_containers()?;
-        if self.mode == Mode::Auto {
-            containers.retain(|published| !self.is_ignored(published));
-        }
-        if !containers.is_empty() && self.is_doubtful(&containers, &sockets) {
-            self.system.complete_ports(&mut containers);
-        }
+        let containers = self.find_containers(&sockets)?;
         Ok(self.sort_out(sockets, &containers))
     }
 
-    /// Whether the list of containers could be missing a port. It takes longer to ask for the
-    /// details of each container, and Docker doesn't answer if one of them hangs.
+    /// Lists the containers. If that isn't possible, it's only an error if they are essential.
+    fn find_containers(&mut self, sockets: &[Socket]) -> Result<Vec<PublishedContainer>> {
+        if self.mode == Mode::Process || self.is_runtime_broken {
+            return Ok(vec![]);
+        }
+        match self.list_containers(sockets) {
+            Err(e) if self.mode == Mode::Auto => {
+                self.is_runtime_broken = true;
+                match e.kind() {
+                    // That's normal for many users. What forwards the ports of containers
+                    // belongs to someone else then, so it can't be killed by accident.
+                    ErrorKind::PermissionDenied | ErrorKind::Unsupported => debug!("{e}"),
+                    _ => warn!("Containers were not checked: {e}"),
+                }
+                Ok(vec![])
+            }
+            containers => containers,
+        }
+    }
+
+    fn list_containers(&self, sockets: &[Socket]) -> Result<Vec<PublishedContainer>> {
+        let mut containers = self.system.list_containers()?;
+        if self.mode == Mode::Auto {
+            containers.retain(|published| !self.is_ignored(published));
+        }
+        if !containers.is_empty() && self.is_doubtful(&containers, sockets) {
+            self.system.complete_ports(&mut containers)?;
+        }
+        Ok(containers)
+    }
+
+    /// Whether the list of containers could be missing a port. It takes longer to find that
+    /// out, so killport only does it if there is a reason.
     fn is_doubtful(&self, containers: &[PublishedContainer], sockets: &[Socket]) -> bool {
-        let is_listed = |port| {
+        let is_listed = |socket: &Socket| {
             let mut ports = containers.iter().flat_map(|published| &published.ports);
-            ports.any(|published| published.port == port)
+            ports.any(|port| (port.port, port.protocol) == (socket.port, socket.protocol))
         };
         // These can forward their port to a container, but not to one that is listed there.
         let is_unclear = |socket: &Socket| match &socket.owner {
             Owner::Process(process) if process.role() != Role::ContainerRuntime => false,
-            _ => !is_listed(socket.port),
+            _ => !is_listed(socket),
         };
         self.mode == Mode::Container || sockets.iter().any(is_unclear)
     }
@@ -172,25 +197,6 @@ impl<'a, S: System> Search<'a, S> {
     fn is_wanted(&self, port: u16) -> bool {
         // Sockets that don't have a port yet say that it's 0.
         port != 0 && self.ports.iter().any(|ports| ports.contains(port))
-    }
-
-    fn list_containers(&mut self) -> Result<Vec<PublishedContainer>> {
-        if self.mode == Mode::Process || self.is_runtime_broken {
-            return Ok(vec![]);
-        }
-        match self.system.list_containers() {
-            Err(e) if self.mode == Mode::Auto => {
-                self.is_runtime_broken = true;
-                match e.kind() {
-                    // That's normal for many users. What forwards the ports of containers
-                    // belongs to someone else then, so it can't be killed by accident.
-                    ErrorKind::PermissionDenied | ErrorKind::Unsupported => debug!("{e}"),
-                    _ => warn!("Containers were not checked: {e}"),
-                }
-                Ok(vec![])
-            }
-            containers => containers,
-        }
     }
 
     /// Decides what is a listener of its own, and what may be killed.
@@ -526,6 +532,45 @@ mod tests {
         let node = "3000/tcp: process 'node' (PID 42)".to_string();
         assert_eq!(find(&computer, Mode::Auto), [node, minio(9000)]);
         assert_eq!(computer.questions_to_docker(), 1);
+
+        // Another container uses the same port with another protocol.
+        let computer = Computer::new(|now| {
+            now.use_podman();
+            now.publish("dns", [udp(5000), udp(5001)]);
+            now.publish("web", [tcp(5001)]);
+            now.start(7, "rootlessport", [udp(5000), udp(5001), tcp(5001)]);
+        });
+        let expected = [
+            "5000/udp: container 'dns'",
+            "5001/udp: container 'dns'",
+            "5001/tcp: container 'web'",
+        ];
+        assert_eq!(find(&computer, Mode::Auto), expected);
+    }
+
+    #[test]
+    fn it_can_be_impossible_to_complete_a_list() {
+        let computer = Computer::new(|now| {
+            now.use_podman();
+            now.publish("minio", [tcp(9000), tcp(9001)]);
+            now.start(7, "rootlessport", [tcp(9000), tcp(9001)]);
+            now.break_details(ErrorKind::TimedOut);
+        });
+        let forwarder =
+            |port| format!("{port}/tcp: process 'rootlessport' (PID 7) (ContainerRuntime)");
+        let mut search = Search::new(&computer, vec![PortRange::ALL], Mode::Auto);
+        for _ in 0..3 {
+            let listeners = search.look().unwrap().listeners;
+            let found: Vec<String> = listeners.iter().map(describe).collect();
+            assert_eq!(found, [forwarder(9000), forwarder(9001)]);
+        }
+        // It only gets one chance: first for the list, and then for the details.
+        assert_eq!(computer.questions_to_docker(), 2);
+
+        // Without the details, it's unknown whether a container uses a port.
+        let mut search = Search::new(&computer, vec![PortRange::ALL], Mode::Container);
+        let error = search.look().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
     }
 
     #[test]

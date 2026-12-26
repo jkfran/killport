@@ -445,7 +445,8 @@ fn docker_config(folder: &Path, name: &str, host: Option<&str>) -> PathBuf {
 }
 
 /// Answers requests like Docker does. `answer` gets the path of each request. If it returns
-/// nothing, there is no answer. Returns the value for the `DOCKER_HOST` variable.
+/// nothing, there is no answer, and `null` means that there is no such container. Returns the
+/// value for the `DOCKER_HOST` variable.
 #[cfg(unix)]
 fn fake_docker(folder: &Path, answer: impl Fn(&str) -> Option<Value> + Send + 'static) -> String {
     use std::io::{BufRead, BufReader};
@@ -466,11 +467,16 @@ fn fake_docker(folder: &Path, answer: impl Fn(&str) -> Option<Value> + Send + 's
             let path = path.split_once('?').map_or(path, |(path, _)| path);
             match answer(path) {
                 Some(answer) => {
+                    let (status, answer) = match answer {
+                        Value::Null => ("404 Not Found", json!({"message": "no such container"})),
+                        answer => ("200 OK", answer),
+                    };
                     let answer = answer.to_string();
-                    let head =
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                    let head = "Content-Type: application/json\r\nConnection: close";
                     let length = answer.len();
-                    let answer = format!("{head}\r\nContent-Length: {length}\r\n\r\n{answer}");
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\n{head}\r\nContent-Length: {length}\r\n\r\n{answer}"
+                    );
                     connection.get_mut().write_all(answer.as_bytes()).unwrap();
                 }
                 None => unanswered.push(connection),
@@ -578,13 +584,15 @@ fn docker_can_fail_to_respond() {
 fn podman_does_not_list_all_ports() {
     // Before version 5.5, the list only has the first one of several neighbouring ports.
     let port = free_ports(2);
-    let list = json!([{
-        "Id": "4c01db0b339c",
-        "Names": ["/minio"],
-        "Ports": [{"PrivatePort": 9000, "PublicPort": port, "Type": "tcp"}],
-        // This matters if the tests run in a container.
-        "NetworkSettings": {"Networks": {"podman": {"Gateway": "127.0.0.1"}}},
-    }]);
+    let describe = |id: &str, ports: Value| {
+        // The gateway matters if the tests run in a container.
+        let networks = json!({"podman": {"Gateway": "127.0.0.1"}});
+        let settings = json!({"Networks": networks});
+        json!({"Id": id, "Names": [format!("/{id}")], "Ports": ports, "NetworkSettings": settings})
+    };
+    let first = json!([{"PrivatePort": 9000, "PublicPort": port, "Type": "tcp"}]);
+    // The first one stops before killport asks for its details.
+    let list = json!([describe("job", json!([])), describe("minio", first)]);
     let details = json!({"NetworkSettings": {"Ports": {
         "80/tcp": null,
         "9000/tcp": [{"HostIp": "", "HostPort": port.to_string()}],
@@ -596,12 +604,15 @@ fn podman_does_not_list_all_ports() {
         ..Default::default()
     });
 
-    let run = |details: Option<Value>| {
+    let run = |engine: &str, details: Option<Value>| {
         let list = list.clone();
+        let version = json!({"Components": [{"Name": engine, "Version": "4.3.1"}]});
         let folder = tempfile::tempdir().unwrap();
         let host = fake_docker(folder.path(), move |path| match path {
+            "/version" => Some(version.clone()),
             "/containers/json" => Some(list.clone()),
-            "/containers/4c01db0b339c/json" => details.clone(),
+            "/containers/job/json" => Some(Value::Null),
+            "/containers/minio/json" => details.clone(),
             _ => panic!("{path}"),
         });
         killport_with(format!("--dry-run {port}-{}", port + 1), |command| {
@@ -610,14 +621,18 @@ fn podman_does_not_list_all_ports() {
     };
     let expected = |port| format!("Would kill container 'minio' listening on port {port}\n");
     let both = format!("{}{}", expected(port), expected(port + 1));
-    run(Some(details)).assert(0, &both, "");
+    run("Podman Engine", Some(details)).assert(0, &both, "");
 
-    // A container can hang, and then there are no details.
-    let error = format!(
-        "Port {}: In use by {}, which containers or virtual machines depend on. Stop those \
-         instead, or use --mode process to kill it anyway\n",
-        port + 1,
-        forwarder.service()
-    );
-    run(None).assert(1, &expected(port), &error);
+    let error = |port| {
+        format!(
+            "Port {port}: In use by {}, which containers or virtual machines depend on. Stop \
+             those instead, or use --mode process to kill it anyway\n",
+            forwarder.service()
+        )
+    };
+    // Docker lists all of them. It doesn't answer other questions if a container hangs.
+    run("Engine", None).assert(1, &expected(port), &error(port + 1));
+    let warning = "Containers were not checked: Docker didn't respond within 5 seconds\n";
+    let errors = format!("{warning}{}{}", error(port), error(port + 1));
+    run("Podman Engine", None).assert(1, "", &errors);
 }

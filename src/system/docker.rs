@@ -46,28 +46,37 @@ pub(super) fn list() -> Result<Vec<PublishedContainer>> {
 
 /// Adds the ports that the list of containers can be missing. Before version 5.5, Podman only
 /// lists the first one of several neighbouring ports.
-pub(super) fn complete_ports(containers: &mut [PublishedContainer]) {
+pub(super) fn complete_ports(containers: &mut [PublishedContainer]) -> Result<()> {
     let details = ask(RESPONSE_TIMEOUT, async |docker| {
+        // Docker lists all ports. It's better not to ask it for the details, because it
+        // doesn't answer if a container hangs.
+        let version = docker.version().await.unwrap_or_default();
+        let mut components = version.components.into_iter().flatten();
+        if !components.any(|component| component.name.starts_with("Podman")) {
+            return Ok(vec![]);
+        }
+
         let mut details = vec![];
-        for published in &*containers {
-            details.push(match inspect(&docker, &published.container).await {
-                Err(e) if is_gone(&e) => None,
+        for PublishedContainer { container, .. } in &*containers {
+            details.push(match inspect(&docker, container).await {
+                // It can be gone by now. The others matter anyway.
+                Err(e @ DockerError::DockerResponseServerError { .. }) => {
+                    let name = &container.name;
+                    debug!("Some ports of container '{name}' can be missing: {e}");
+                    None
+                }
                 details => Some(details?),
             });
         }
         Ok(details)
-    });
-    match details {
-        Ok(details) => {
-            for (published, details) in containers.iter_mut().zip(details) {
-                let settings = details.and_then(|details| details.network_settings);
-                let mut ports = all_ports(settings.and_then(|s| s.ports).unwrap_or_default());
-                ports.retain(|port| !published.ports.contains(port));
-                published.ports.append(&mut ports);
-            }
-        }
-        Err(e) => debug!("Some ports of containers can be missing: {e}"),
+    })?;
+    for (published, details) in containers.iter_mut().zip(details) {
+        let settings = details.and_then(|details| details.network_settings);
+        let mut ports = all_ports(settings.and_then(|s| s.ports).unwrap_or_default());
+        ports.retain(|port| !published.ports.contains(port));
+        published.ports.append(&mut ports);
     }
+    Ok(())
 }
 
 /// Sends `signal` to a container, or else the one that the container is set up to stop with.
@@ -116,13 +125,15 @@ async fn inspect(
 
 /// Whether the error means that there is no such container.
 fn is_gone(error: &DockerError) -> bool {
-    matches!(
-        error,
-        DockerError::DockerResponseServerError {
-            status_code: 404,
-            ..
-        }
-    )
+    let DockerError::DockerResponseServerError {
+        status_code,
+        message,
+    } = error
+    else {
+        return false;
+    };
+    // Podman can say that it's an internal error while it removes the container.
+    *status_code == 404 || message.contains("no such container")
 }
 
 /// Sends a request to Docker, but doesn't wait for the answer forever.
@@ -350,6 +361,19 @@ mod tests {
             (8080, Protocol::Tcp, "::"),
         ];
         assert_eq!(found, expected.map(|(port, p, a)| (port, p, a.to_string())));
+    }
+
+    #[test]
+    fn containers_can_be_gone() {
+        let error = |status_code, message: &str| DockerError::DockerResponseServerError {
+            status_code,
+            message: message.to_string(),
+        };
+        let podman = "container 4c01db0b339c does not exist in database: no such container";
+        assert!(is_gone(&error(404, "No such container: 4c01db0b339c")));
+        assert!(is_gone(&error(500, podman)));
+        assert!(!is_gone(&error(500, "the network is broken")));
+        assert!(!is_gone(&DockerError::RequestTimeoutError));
     }
 
     #[test]
