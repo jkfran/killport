@@ -17,8 +17,9 @@ use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::time::timeout;
 
-/// How long Docker gets to answer. It normally takes milliseconds.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long Docker gets to answer. It normally takes milliseconds, but it can take seconds if a
+/// slow computer is busy.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long Docker gets to kill a container. It answers a SIGKILL only when the container
 /// has stopped.

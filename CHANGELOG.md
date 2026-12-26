@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If killport can't find out which ports are in use, that's an error. It used to say that nothing was found
 - If one process on a port can't be killed, the others still are
 - killport finishes its work if nothing reads its output anymore, as in `killport 3000 3001 | head -1`. It used to end right there, before it had killed everything
-- killport no longer hangs if Docker doesn't respond. It stops looking for containers after 5 seconds and continues with processes, unless you use `--mode container`
+- killport no longer hangs if Docker doesn't respond. It stops looking for containers after 10 seconds and continues with processes, unless you use `--mode container`
 - Podman containers are found, and so are containers that publish a UDP port. killport used to kill only the process that forwards the port, while the container kept running. If Docker isn't running, you don't need to set `DOCKER_HOST` for Podman. The containers of a pod share their ports, so killport tells you to stop those yourself
 - On Windows, killport leaves a program alone if it only has the same process ID as the one that opened the port. Windows keeps a port open while another process still uses it, and gives the ID to a new program in the meantime. killport used to kill that one
 - On Windows, administrators can kill services that run as another user. That used to fail with the error `0x5`, unless killport was started from PowerShell. If you aren't allowed to end a process, `--dry-run` already tells you to try again as Administrator

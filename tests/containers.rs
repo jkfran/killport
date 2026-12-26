@@ -441,8 +441,10 @@ mod inside {
 #[test]
 #[ignore = "needs Docker"]
 fn a_docker_context_can_be_a_leftover() {
-    if std::env::var_os("DOCKER_HOST").is_some() && is_docker_running() {
-        eprintln!("skipping: killport would use the default Docker, unlike the tests");
+    // With `DOCKER_HOST`, the tests use Podman, which killport finds if Docker isn't running.
+    // Without it, they can use one that has another socket, such as Colima.
+    if std::env::var_os("DOCKER_HOST").is_some() == is_docker_running() {
+        eprintln!("skipping: killport would use another Docker than the tests");
         return;
     }
     let port = free_port();
@@ -623,7 +625,7 @@ fn docker_can_fail_to_respond() {
         use_docker_config(command, config);
     });
 
-    let problem = "Docker didn't respond within 5 seconds";
+    let problem = "Docker didn't respond within 10 seconds";
     let service = server.service();
     processes.assert(
         0,
@@ -637,7 +639,7 @@ fn docker_can_fail_to_respond() {
     let containers = containers.join().unwrap();
     containers.assert(1, "", &format!("{problem}\n"));
     // Docker gets one chance, and not one for each port.
-    assert!(started.elapsed().as_secs() < 9, "{:?}", started.elapsed());
+    assert!(started.elapsed().as_secs() < 18, "{:?}", started.elapsed());
 }
 
 #[cfg(unix)]
@@ -795,7 +797,7 @@ fn podman_does_not_list_all_ports() {
     };
     // Docker lists all of them. It doesn't answer other questions if a container hangs.
     run("Engine", None).assert(1, &expected(port), &error(port + 1));
-    let warning = "Containers were not checked: Docker didn't respond within 5 seconds\n";
+    let warning = "Containers were not checked: Docker didn't respond within 10 seconds\n";
     let errors = format!("{warning}{}{}", error(port), error(port + 1));
     run("Podman Engine", None).assert(1, "", &errors);
 }
